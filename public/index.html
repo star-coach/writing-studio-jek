@@ -3,132 +3,78 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>글감 데스크 — 글쓰기 파이프라인</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Noto+Serif+KR:wght@400;500;600;700&family=Noto+Sans+KR:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<meta name="theme-color" content="#172438" />
+<title>글감 데스크 3.0 — 나의 집필 작업실</title>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Noto+Sans+KR:wght@400;500;600;700;800;900&family=Noto+Serif+KR:wght@400;500;600;700&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="/style.css" />
 </head>
 <body>
-
 <section id="login-view" class="login-view">
-  <form id="login-form" class="login-card">
-    <div class="masthead-mark">記</div><h1>글감 데스크</h1>
-    <p class="hint">개인 지식·집필 작업실</p>
-    <label for="login-email">이메일</label><input id="login-email" class="field" type="email" required autocomplete="username" />
-    <label for="login-password">비밀번호</label><input id="login-password" class="field" type="password" required autocomplete="current-password" />
-    <button class="btn btn-primary" id="btn-login" type="submit">로그인</button>
-    <p id="login-status" role="status" class="hint"></p>
+  <div class="login-story"><div class="brand-mark large">記</div><h1>생각을<br>글로 만드는<br><span>나의 작업실.</span></h1><p>글감부터 완성 원고, 연구자료까지.</p></div>
+  <form id="login-form" class="login-card"><div class="brand-mark">記</div><h2>글감 데스크</h2><p class="muted">개인 전용 집필 작업실에 로그인</p>
+    <label>이메일<input id="login-email" type="email" autocomplete="username" required></label>
+    <label>비밀번호<input id="login-password" type="password" autocomplete="current-password" required></label>
+    <button id="btn-login" class="btn primary wide" type="submit">로그인</button><p id="login-status" class="muted" role="status"></p>
   </form>
 </section>
-<div id="app" class="hidden">
-
-  <!-- ===================== 헤더 ===================== -->
-  <header class="masthead">
-    <div class="masthead-inner">
-      <div class="masthead-left">
-        <span class="masthead-mark">記</span>
-        <div class="masthead-titles">
-          <h1 class="masthead-title">글감 데스크</h1>
-          <p class="masthead-sub">기획 · 연구 · 집필 · 지식 자산</p>
+<div id="app" class="app hidden">
+  <aside class="sidebar" aria-label="작업실 메뉴">
+    <a id="brand-home" href="#" class="brand"><span class="brand-mark">記</span><span><strong>글감 데스크</strong><small>나의 집필 작업실</small></span></a>
+    <button id="btn-new-post" class="btn primary new-write"><span>＋</span> 새 글 쓰기</button>
+    <button id="btn-import-writing" class="btn sidebar-import">↥ 원고 가져오기</button>
+    <div class="nav-group"><span class="nav-label">원고</span>
+      <button data-filter="all" class="side-link active"><span class="nav-glyph">▦</span> 전체 원고 <b id="count-all">0</b></button>
+      <button data-filter="idea" class="side-link"><span class="nav-glyph idea">◇</span> 아이디어 <b id="count-idea">0</b></button>
+      <button data-filter="edit" class="side-link"><span class="nav-glyph edit">✎</span> 집필 중 <b id="count-edit">0</b></button>
+      <button data-filter="publish" class="side-link"><span class="nav-glyph ready">○</span> 발행 준비 <b id="count-publish">0</b></button>
+      <button data-filter="done" class="side-link"><span class="nav-glyph done">✓</span> 발행 기록 <b id="count-done">0</b></button>
+      <button id="btn-knowledge" class="side-link"><span class="nav-glyph library">▤</span> 자료·지식 자산</button>
+      <button data-filter="archive" class="side-link"><span class="nav-glyph">▣</span> 보관함</button>
+    </div>
+    <div class="nav-group projects"><div class="nav-label">프로젝트</div><div id="project-nav"></div></div>
+    <div class="side-bottom"><span id="demo-badge" class="demo-badge hidden">체험용 예시 자료 · 서버 미연결</span><button id="btn-settings" class="side-link">⚙ 설정 및 백업</button><button id="btn-logout" class="side-link">↪ 로그아웃</button></div>
+  </aside>
+  <main class="workspace">
+    <header class="topbar"><button id="mobile-menu" class="btn icon-btn" aria-label="메뉴 열기">☰</button><div id="breadcrumb">원고 / 전체 원고</div><span id="save-status" class="save-status" role="status">저장 상태 확인 중</span></header>
+    <section id="board-view" class="board-view">
+      <div class="page-head"><div><h1 id="board-heading">나의 원고</h1><p id="board-stats" class="muted">전체 0건</p></div><button id="btn-new-idea" class="btn soft">◇ 글감 메모</button></div>
+      <div id="status-summary" class="status-summary"></div>
+      <div class="list-toolbar"><label class="search-wrap"><span>⌕</span><input id="search-box" type="search" placeholder="제목, 본문, 자료, 태그 검색" aria-label="원고 검색"></label><select id="project-filter" aria-label="프로젝트"><option value="">모든 프로젝트</option></select><select id="type-filter" aria-label="글 유형"><option value="">모든 유형</option></select><select id="sort-filter" aria-label="정렬"><option value="recent">최근 수정순</option><option value="title">제목순</option><option value="series">연재순</option></select></div>
+      <div id="board" class="document-list"></div>
+    </section>
+    <section id="post-view" class="post-view hidden">
+      <div class="editor-top"><button id="btn-back" class="btn ghost">← 원고 목록</button><div class="editor-actions"><button id="btn-focus" class="btn ghost">집중 모드</button><button id="btn-open-chat" class="btn blue">✦ ChatGPT와 쓰기</button><button id="btn-save-version" class="btn primary">버전 저장</button></div></div>
+      <div class="editor-grid">
+        <div class="writing-column">
+          <div class="document-header"><div class="doc-status-row"><select id="post-stage-select" aria-label="원고 상태"></select><span id="doc-metadata-summary" class="muted"></span><button id="btn-delete-post" class="btn small ghost">보관</button></div>
+            <input id="post-title-input" class="title-input" placeholder="글의 제목을 입력하세요" aria-label="글 제목">
+          </div>
+          <div class="writing-toolbar"><div class="tool-group"><button class="format-btn" data-format="h2" aria-label="소제목">H2</button><button class="format-btn" data-format="bold" aria-label="굵게"><b>B</b></button><button class="format-btn" data-format="quote" aria-label="인용">❝</button><button class="format-btn" data-format="list" aria-label="목록">≡</button></div><div class="tool-group"><button id="btn-preview" class="btn small ghost">미리보기</button><button id="btn-paste-current" class="btn small ghost">가져오기</button><button id="btn-copy-body" class="btn small ghost">본문 복사</button></div></div>
+          <div class="paper"><textarea id="edited-content" aria-label="원고 본문" placeholder="어떤 생각이든, 여기서부터 시작하세요." spellcheck="true"></textarea><div id="markdown-preview" class="preview hidden"></div></div>
+          <div class="editor-footer"><span id="word-count">0자 · 0단어</span><span id="version-count">버전 0개</span><button id="btn-export-markdown" class="btn small ghost">↓ Markdown</button></div>
         </div>
+        <aside class="context-panel" aria-label="집필 보조 도구">
+          <div class="context-head"><div class="context-title"><h2>집필 도구</h2><button id="btn-toggle-context" class="btn small ghost" aria-label="보조 도구 접기">−</button></div><nav id="context-tabs"><button data-panel="sources" class="active">자료</button><button data-panel="notes">메모</button><button data-panel="versions">버전</button><button data-panel="details">정보</button></nav></div>
+          <div id="stage-panels" class="context-content"></div>
+        </aside>
       </div>
-      <div class="masthead-right">
-        <button id="btn-new-post" class="btn btn-primary">+ 새 글 시작</button>
-        <button id="btn-knowledge" class="btn btn-ghost">지식 자산</button>
-        <button id="btn-logout" class="btn btn-ghost">로그아웃</button>
-        <button id="btn-settings" class="btn btn-ghost" title="API 키 / 설정">설정</button>
-      </div>
-    </div>
-  </header>
-
-  <!-- ===================== 보드(칸반) 뷰 ===================== -->
-  <main id="board-view" class="board-view">
-    <div class="board-toolbar">
-      <input id="search-box" type="text" placeholder="제목 또는 키워드로 글 찾기…" class="search-input" />
-      <select id="project-filter" class="field compact" aria-label="프로젝트"><option value="">모든 프로젝트</option></select>
-      <select id="type-filter" class="field compact" aria-label="글 유형"><option value="">모든 유형</option></select>
-      <label class="archive-toggle"><input id="archive-filter" type="checkbox" /> 보관함</label>
-      <div class="board-stats" id="board-stats"></div>
-    </div>
-
-    <div class="board" id="board">
-      <!-- 단계별 컬럼이 JS로 렌더링됩니다 -->
-    </div>
+    </section>
+    <section id="knowledge-view" class="board-view hidden">
+      <div class="page-head"><div><h1>자료·지식 자산</h1><p class="muted">근거, 경험, 이론을 기록하고 여러 글에서 활용하세요.</p></div><button id="btn-add-asset" class="btn primary">＋ 자료 등록</button></div>
+      <div class="list-toolbar"><label class="search-wrap"><span>⌕</span><input id="asset-search" type="search" placeholder="제목, 내용, 출처 검색" aria-label="자료 검색"></label><select id="asset-type-filter" aria-label="자료 유형"><option value="">모든 자료</option></select><label class="check-label"><input id="asset-archive-filter" type="checkbox"> 보관 자료</label></div>
+      <div id="asset-editor" class="panel-card hidden"><h2>자료 편집</h2><label>제목<input id="asset-title"></label><div class="two-fields"><label>유형<select id="asset-type"></select></label><label>프로젝트<input id="asset-project" list="project-options"></label></div><label>출처·URL·DOI<input id="asset-source"></label><label>자료 내용 및 메모<textarea id="asset-content" rows="7"></textarea></label><div class="row"><button id="btn-save-asset" class="btn primary">저장</button><button id="btn-cancel-asset" class="btn ghost">취소</button></div></div>
+      <div id="knowledge-list" class="knowledge-grid"></div>
+      <section id="library-linked" class="linked-library"></section>
+    </section>
   </main>
-
-  <!-- ===================== 글 상세(워크스페이스) 뷰 ===================== -->
-  <main id="post-view" class="post-view hidden">
-    <div class="post-view-header">
-      <button id="btn-back" class="btn btn-ghost">← 보드로</button>
-      <input id="post-title-input" class="post-title-input" placeholder="제목을 입력하세요" />
-      <div class="post-actions">
-        <select id="post-stage-select" class="stage-select"></select>
-        <button id="btn-delete-post" class="btn btn-danger-ghost">보관</button>
-      </div>
-    </div>
-
-    <div class="post-metadata panel-card">
-      <label>프로젝트<input id="post-project" class="field" list="project-options" placeholder="예: HADA 성취력" /></label>
-      <datalist id="project-options"></datalist>
-      <label>유형<select id="post-type" class="field"></select></label>
-      <label>태그<input id="post-tags" class="field" placeholder="쉼표로 구분" /></label>
-      <label>독자<input id="post-audience" class="field" placeholder="예: 전문 코치" /></label>
-    </div>
-    <nav class="stage-tabs" id="stage-tabs"></nav>
-
-    <div class="stage-panels" id="stage-panels">
-      <!-- 단계별 패널이 JS로 렌더링됩니다 -->
-    </div>
-  </main>
-
-  <main id="knowledge-view" class="board-view hidden">
-    <div class="knowledge-head"><div><h2>지식 자산</h2><p class="hint">경험, 이론, 참고문헌을 보존하고 글에서 다시 활용하세요.</p></div><div><button id="btn-knowledge-back" class="btn btn-secondary">보드로</button> <button id="btn-add-asset" class="btn btn-primary">+ 새 자산</button></div></div>
-    <label class="archive-toggle"><input id="asset-archive-filter" type="checkbox" /> 보관한 자산</label><input id="asset-search" class="search-input" placeholder="제목·내용·프로젝트로 검색" />
-    <div id="knowledge-list" class="knowledge-grid"></div>
-    <div id="asset-editor" class="panel-card hidden">
-      <h3>지식 자산 편집</h3><label>제목<input id="asset-title" class="field" required /></label>
-      <div class="asset-fields"><label>구분<select id="asset-type" class="field"></select></label><label>프로젝트<input id="asset-project" class="field" list="project-options" /></label></div>
-      <label>내용<textarea id="asset-content" class="field" rows="8"></textarea></label>
-      <label>출처·DOI·쪽수<input id="asset-source" class="field" /></label>
-      <div class="panel-tools"><button id="btn-save-asset" class="btn btn-primary">저장</button><button id="btn-cancel-asset" class="btn btn-secondary">취소</button></div>
-    </div>
-  </main>
-
-  <!-- ===================== 설정 모달 ===================== -->
-  <div id="settings-modal" class="modal hidden">
-    <div class="modal-card">
-      <div class="modal-head">
-        <h2>설정</h2>
-        <button id="btn-close-settings" class="btn btn-ghost">닫기</button>
-      </div>
-      <div class="modal-body">
-        <p class="modal-desc">
-          API 키는 이 화면에서 입력하지 않습니다. Anthropic API 키는 Netlify 환경변수(<code>ANTHROPIC_API_KEY</code>)에만 저장되며, 브라우저에는 절대 노출되지 않습니다.
-        </p>
-        <div class="settings-row">
-          <label>데이터 저장 위치</label>
-          <div class="settings-value" id="storage-mode-label">이 브라우저(로컬 저장소)</div>
-        </div>
-        <div class="settings-row"><label>저장 및 동기화</label><p id="firebase-status" role="status" class="hint">연결 확인 중</p><button id="btn-retry-sync" class="btn btn-secondary">저장 재시도</button></div>
-        <div class="settings-row"><label>이 브라우저의 AI 사용량</label><p id="usage-status" class="hint"></p></div>
-        <div class="settings-row"><label>원고 복구</label><p id="recovery-status" class="hint"></p><button id="btn-recover-local" class="btn btn-secondary">이전 로컬 원고 복구</button></div>
-        <div class="settings-row">
-          <button id="btn-export-data" class="btn btn-secondary">전체 데이터 내보내기 (JSON)</button>
-          <button id="btn-import-data" class="btn btn-secondary">데이터 가져오기</button>
-          <input type="file" id="import-file-input" accept=".json" class="hidden" />
-        </div>
-      </div>
-    </div>
-  </div>
-
-  <div id="toast-container" class="toast-container"></div>
-
+  <datalist id="project-options"></datalist>
+  <div id="settings-modal" class="modal hidden"><div class="modal-card"><div class="modal-head"><h2>설정 및 백업</h2><button id="btn-close-settings" class="btn ghost">닫기</button></div><div class="settings-row"><strong>AI 협업</strong><p>별도 AI API 호출 없이 사용합니다. ChatGPT의 기존 사용 한도가 적용되며, 결과를 원고에 가져올 수 있습니다.</p></div><div class="settings-row"><strong>저장 위치</strong><p id="storage-mode-label">확인 중</p><p id="firebase-status" role="status"></p><button id="btn-retry-sync" class="btn soft">저장 재시도</button></div><div class="settings-row"><strong>원고 복구</strong><p id="recovery-status"></p><button id="btn-recover-local" class="btn soft">복구 자료 가져오기</button></div><div class="settings-row"><strong>백업</strong><div class="row"><button id="btn-export-data" class="btn soft">전체 JSON 내보내기</button><button id="btn-import-data" class="btn soft">JSON 가져오기</button></div><input type="file" id="import-file-input" accept=".json" class="hidden"></div></div></div>
+  <div id="import-modal" class="modal hidden"><div class="modal-card"><div class="modal-head"><h2>원고 가져오기</h2><button id="btn-close-import" class="btn ghost">닫기</button></div><p class="muted">ChatGPT 답변이나 기존 원고를 그대로 붙여넣고 저장하세요.</p><label>Markdown 또는 텍스트 파일<input id="writing-file" type="file" accept=".md,.txt,text/plain,text/markdown"></label><label>제목 (선택)<input id="import-title" placeholder="비우면 첫 줄에서 가져옵니다"></label><label>본문<textarea id="import-text" rows="12" placeholder="완성 원고 또는 초안을 여기에 붙여넣으세요"></textarea></label><label id="import-mode-row">가져오기 방식<select id="import-mode"><option value="append">현재 글 뒤에 추가</option><option value="replace">현재 본문 교체 (기존 버전 보존)</option><option value="new">새 원고로 만들기</option></select></label><div class="row"><button id="btn-apply-import" class="btn primary">원고 저장</button></div></div></div>
+  <div id="chat-modal" class="modal hidden"><div class="modal-card"><div class="modal-head"><h2>ChatGPT에게 요청</h2><button id="btn-close-chat" class="btn ghost">닫기</button></div><label>어떤 도움이 필요하세요?<select id="chat-task"><option value="research">최근 자료·논문 검색</option><option value="idea">주제 발굴</option><option value="draft">초고 작성</option><option value="revise">문장과 논지 다듬기</option><option value="verify">사실 검증</option></select></label><label>추가 요청<textarea id="chat-extra" rows="2" placeholder="예: 2026년 연구 중심, 2000자 칼럼"></textarea></label><label>복사할 요청문<textarea id="chat-prompt" rows="12"></textarea></label><div class="row"><button id="btn-copy-prompt" class="btn primary">요청문 복사</button><a href="https://chatgpt.com/" target="_blank" rel="noopener noreferrer" class="btn blue">ChatGPT 열기 ↗</a></div><p class="muted">복사한 요청문을 ChatGPT에 붙여넣고, 결과는 원고 가져오기로 저장하세요. 원고는 자동 전송하지 않습니다.</p></div></div>
+  <div id="toast-container" class="toast-container" role="status"></div>
 </div>
-
 <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-database-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
-<script src="/app.js"></script>
-</body>
-</html>
+<script src="/app.js"></script></body></html>
