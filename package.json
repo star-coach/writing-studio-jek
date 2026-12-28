@@ -1,7 +1,7 @@
 {
   "name": "blog-pipeline",
-  "version": "2.0.0",
-  "description": "AI 협업 블로그 글쓰기 파이프라인 - 주제추천부터 발행까지",
+  "version": "3.0.0",
+  "description": "개인 집필 및 자료 관리 — 별도 AI API 호출 없음",
   "engines": {
     "node": ">=18"
   },
