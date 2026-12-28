@@ -1,0 +1,13 @@
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+    "posts": {
+      ".read": "auth != null && auth.uid === 'REPLACE_WITH_OWNER_UID'",
+      "$postId": {
+        ".write": "auth != null && auth.uid === 'REPLACE_WITH_OWNER_UID' && newData.exists()",
+        ".validate": "newData.hasChildren(['id', 'title', 'stage']) && newData.child('id').val() === $postId"
+      }
+    }
+  }
+}
