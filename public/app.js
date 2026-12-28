@@ -16,6 +16,10 @@ const STAGES = [
   { id: "done",     label: "발행 완료",   short: "완료", accent: "#26262A" },
 ];
 
+const PROJECT_SEEDS = ["HADA 성취력", "꿈꿀 권리", "코칭심리학", "AI와 행정혁신", "정코치의 일상과 통찰"];
+const POST_TYPES = ["블로그", "칼럼", "학술·연구", "에세이", "도서 원고", "강의·교재", "코칭 프로그램"];
+const ASSET_TYPES = ["나의 이론", "나의 경험", "나의 통찰", "나의 문장", "연구 근거", "코칭 도구"];
+const CLIENT_ID = uid();
 const STAGE_INDEX = Object.fromEntries(STAGES.map((s, i) => [s.id, i]));
 
 function uid() {
@@ -40,6 +44,8 @@ function emptyPost() {
   return {
     id: uid(),
     title: "",
+    kind: "post", project: "", contentType: "블로그", tags: "", audience: "",
+    archivedAt: "", revision: 0, writer: "", editHistory: [], assetType: "나의 통찰", assetContent: "", assetSource: "",
     stage: "idea",
     createdAt: nowISO(),
     updatedAt: nowISO(),
@@ -107,12 +113,14 @@ function normalizePost(raw) {
   const post = { ...base, ...raw };
   const arrayFields = [
     "ideaCandidates", "researchQueries", "verifyItems",
-    "draftHistory", "seoChecklist", "publishChecklist",
+    "draftHistory", "seoChecklist", "publishChecklist", "editHistory",
   ];
   arrayFields.forEach((key) => {
     if (!Array.isArray(post[key])) post[key] = [];
+    else post[key]=post[key].filter(item=>item&&typeof item==="object"&&!Array.isArray(item));
   });
   const stringFields = [
+    "kind", "project", "contentType", "tags", "audience", "archivedAt", "writer", "assetType", "assetContent", "assetSource",
     "title", "ideaSeed", "ideaChosen", "researchNotes", "knowhowNotes",
     "draftPrompt", "draftOutput", "editedContent", "editNotes",
     "seoTitle", "seoDescription", "seoKeywords", "publishPlatform",
@@ -121,6 +129,8 @@ function normalizePost(raw) {
   stringFields.forEach((key) => {
     if (typeof post[key] !== "string") post[key] = "";
   });
+  post.revision = Number.isInteger(post.revision) && post.revision >= 0 ? post.revision : 0;
+  if (!STAGE_INDEX.hasOwnProperty(post.stage)) post.stage = "idea";
   return post;
 }
 
@@ -128,7 +138,7 @@ function normalizePost(raw) {
 // 기본 Firebase 설정 (정을균 님의 writing-studio-jek 프로젝트)
 // 별도 설정 없이 앱을 처음 열면 자동으로 이 설정으로 연결을 시도합니다.
 // ============================================================
-const DEFAULT_FIREBASE_CONFIG = {
+const DEFAULT_FIREBASE_CONFIG = window.WRITING_STUDIO_FIREBASE_CONFIG || {
   apiKey: "AIzaSyBpoGZ7dsuN9VmUx2nWEXZO3WumLrJNb4I",
   authDomain: "writing-studio-jek.firebaseapp.com",
   projectId: "writing-studio-jek",
@@ -142,158 +152,171 @@ const DEFAULT_FIREBASE_CONFIG = {
 // ============================================================
 // 저장소 레이어 (localStorage + 선택적 Firebase)
 // ============================================================
-const Store = {
-  posts: {},
-  firebaseApp: null,
-  firebaseDb: null,
-  firebaseEnabled: false,
-
-  LOCAL_KEY: "blogpipeline_posts_v1",
-  FIREBASE_CONFIG_KEY: "blogpipeline_firebase_config_v1",
-
-  loadLocal() {
-    try {
-      const raw = localStorage.getItem(this.LOCAL_KEY);
-      this.posts = raw ? JSON.parse(raw) : {};
-    } catch (e) {
-      console.error("로컬 데이터 로드 실패", e);
-      this.posts = {};
-    }
-  },
-
-  saveLocal() {
-    try {
-      localStorage.setItem(this.LOCAL_KEY, JSON.stringify(this.posts));
-    } catch (e) {
-      console.error("로컬 데이터 저장 실패", e);
-      showToast("로컬 저장에 실패했습니다. 저장 공간을 확인하세요.", "error");
-    }
-  },
-
-  async tryInitFirebase() {
-    const raw = localStorage.getItem(this.FIREBASE_CONFIG_KEY);
-    const configStr = raw || JSON.stringify(DEFAULT_FIREBASE_CONFIG);
-    if (!raw) {
-      // 처음 실행이면 기본 설정을 저장해두고 사용
-      localStorage.setItem(this.FIREBASE_CONFIG_KEY, configStr);
-    }
-    try {
-      const config = JSON.parse(configStr);
-      this.firebaseApp = firebase.initializeApp(config);
-      this.firebaseDb = firebase.database();
-      this.firebaseEnabled = true;
-      this.listenFirebase();
-      setFirebaseStatus(true);
-    } catch (e) {
-      console.error("Firebase 초기화 실패", e);
-      setFirebaseStatus(false, e.message);
-    }
-  },
-
-  // 내가 직접 Store.upsertPost()로 Firebase에 쓴 직후 들어오는 echo 콜백을
-  // 구분하기 위한 타임스탬프. 이 값 이후 짧은 시간 안에 트리거된 'value' 콜백은
-  // 화면을 다시 그리지 않고 데이터만 동기화한다.
-  lastLocalWriteAt: 0,
-
-  listenFirebase() {
-    if (!this.firebaseDb) return;
-    this.firebaseDb.ref("posts").on("value", (snap) => {
-      const remote = snap.val() || {};
-      const normalizedRemote = {};
-      Object.keys(remote).forEach((id) => {
-        normalizedRemote[id] = normalizePost(remote[id]);
-      });
-      this.posts = normalizedRemote;
-      this.saveLocal();
-      const isLikelyEcho = Date.now() - this.lastLocalWriteAt < 1500;
-      // 입력칸에 포커스가 있는 동안(타이핑 중)이거나, 방금 내가 직접 쓴
-      // 데이터의 echo로 추정될 때는 화면을 다시 그리지 않는다.
-      // 그렇지 않으면 타이핑 중에 DOM이 교체되어 입력이 끊긴다.
-      if (isEditingActiveElement() || isLikelyEcho) return;
-      renderBoard();
-      if (currentPostId && this.posts[currentPostId]) {
-        renderPostView();
-      }
+// 로그인 후에만 자료를 불러오고, 로컬 미저장 자료는 복구용으로 남긴다.
+function readLocal(key, fallback = {}) {
+  try { return JSON.parse(localStorage.getItem(key) || "null") || fallback; } catch { return fallback; }
+}
+function validRecordId(id) { return typeof id === "string" && /^[a-zA-Z0-9_-]{1,100}$/.test(id) && !["__proto__", "constructor", "prototype"].includes(id); }
+function recordFingerprint(value) {
+  const stable = x => Array.isArray(x) ? x.map(stable) : x && typeof x === "object" ? Object.fromEntries(Object.keys(x).sort().map(k=>[k,stable(x[k])])) : x;
+  const copy = normalizePost(value);delete copy.writer;delete copy.revision;delete copy.updatedAt;
+  return JSON.stringify(stable(copy));
+}
+function sameRecord(a,b){return !!a&&!!b&&recordFingerprint(a)===recordFingerprint(b);}
+function normalizeRecords(raw) {
+  const out = {};
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    Object.entries(raw).forEach(([id, value]) => {
+      if (validRecordId(id) && value && typeof value === "object" && !Array.isArray(value)) out[id] = normalizePost({...value, id});
     });
-  },
-
-  async connectFirebase(configStr) {
+  }
+  return out;
+}
+function makeRecoveryCopy(post) {
+  return normalizePost({...post, id: uid(), title: "[복구본] " + (post.title || "제목 없음").replace(/^\[복구본\] /, ""), archivedAt: "", revision: 0, writer: "", createdAt: nowISO(), updatedAt: nowISO()});
+}
+const Store = {
+  posts: {}, firebaseDb: null, firebaseEnabled: false, owner: null,
+  pending: new Map(), running: new Map(), recovery: {}, remote: {}, baselines:new WeakMap(),
+  LOCAL_KEY: "blogpipeline_posts_v1",
+  localKey() { return "blogpipeline_recovery_v2_" + this.owner.uid; },
+  persistRecovery() {
+    if (!this.owner) return;
     try {
-      const config = JSON.parse(configStr);
-      localStorage.setItem(this.FIREBASE_CONFIG_KEY, configStr);
-      if (this.firebaseApp) {
-        await this.firebaseApp.delete();
+      const records = {...this.recovery};
+      for (const [id, entry] of this.pending) records[id] = entry.post;
+      localStorage.setItem(this.localKey(), JSON.stringify(records));
+    } catch { showToast("로컬 복구용 저장 공간 부족 — JSON 백업을 내려받으세요.", "error"); }
+  },
+  refreshStatus() {
+    const n = this.pending.size;
+    const label = document.getElementById("firebase-status");
+    if(label) label.textContent = !this.firebaseEnabled ? "연결 대기 중" : n ? `저장 대기/재시도 ${n}건 (로컬 복구본 보존)` : "✓ 서버 저장 완료";
+    const mode = document.getElementById("storage-mode-label");
+    if(mode) mode.textContent = "Firebase · 본인 계정 전용";
+    const recovery = document.getElementById("recovery-status");
+    if(recovery) recovery.textContent = `복구 가능한 이전/미동기 자료 ${Object.keys(this.recovery).length}건`;
+  },
+  async login(user) {
+    const token = await user.getIdToken();
+    const res = await fetch("/api/session", {headers: {Authorization: "Bearer " + token}});
+    if(!res.ok) throw Error("허용된 사용자 계정인지 확인할 수 없습니다. 관리자 설정을 확인하세요.");
+    this.owner = user; this.firebaseDb = firebase.database();
+    const snap = await this.firebaseDb.ref("posts").get();
+    this.remote = normalizeRecords(snap.val()); this.posts = {...this.remote};
+    const cached = normalizeRecords(readLocal(this.localKey()));
+    const legacy = localStorage.getItem(this.localKey()+":legacy-reviewed") ? {} : normalizeRecords(readLocal(this.LOCAL_KEY));
+    this.recovery = {};
+    for(const [id, post] of Object.entries({...legacy, ...cached})) {
+      // 이전 로컬 자료와 서버 내용이 다르면 자동 덮어쓰지 않는다.
+      if(!sameRecord(post,this.remote[id])) this.recovery[id] = post;
+    }
+    this.persistRecovery();
+    this.firebaseEnabled=true;
+    this.firebaseDb.ref("posts").on("value", snapshot => {
+      if (this.owner !== user) return;
+      const remote = normalizeRecords(snapshot.val()); this.remote = remote;
+      for (const [id, post] of Object.entries(remote)) {
+        if(this.pending.has(id) || (id === currentPostId && isEditingActiveElement())) continue;
+        this.posts[id] = post;
       }
-      this.firebaseApp = firebase.initializeApp(config);
-      this.firebaseDb = firebase.database();
-      this.firebaseEnabled = true;
-      // 기존 로컬 데이터를 한 번 업로드(머지)
-      const localPosts = this.posts;
-      const snap = await this.firebaseDb.ref("posts").get();
-      const remote = snap.val() || {};
-      const merged = { ...remote, ...localPosts };
-      await this.firebaseDb.ref("posts").set(merged);
-      this.listenFirebase();
-      setFirebaseStatus(true);
-      showToast("Firebase에 연결되었습니다.", "success");
-    } catch (e) {
-      console.error(e);
-      setFirebaseStatus(false, e.message);
-      showToast("Firebase 연결 실패: " + e.message, "error");
+      for(const id of Object.keys(this.posts)) if(!remote[id] && !this.pending.has(id) && id!==currentPostId) delete this.posts[id];
+      this.refreshStatus(); renderBoard();
+      if(currentPostId && !isEditingActiveElement() && !this.pending.has(currentPostId)) renderPostView();
+    }, () => { this.firebaseEnabled = false; this.refreshStatus(); showToast("서버 읽기 실패 — 설정과 권한을 확인하세요.", "error"); });
+    this.refreshStatus();
+  },
+  clearSession() {
+    if(this.firebaseDb) this.firebaseDb.ref("posts").off();
+    this.persistRecovery(); this.owner=null; this.firebaseEnabled=false;
+    this.posts={}; this.remote={}; this.recovery={}; this.pending.clear(); this.running.clear();
+    this.baselines=new WeakMap();
+  },
+  upsertPost(raw, defer=false) {
+    if(!this.owner || !validRecordId(raw.id)) return;
+    const baseline=this.baselines.get(raw);
+    const current=this.posts[raw.id];
+    let merged=structuredClone(raw);
+    if(baseline && current) {
+      merged=structuredClone(current);
+      for(const [key,value] of Object.entries(raw)) if(!["revision","writer","updatedAt"].includes(key)&&JSON.stringify(value)!==JSON.stringify(baseline[key])) merged[key]=structuredClone(value);
+    }
+    const post = normalizePost({...merged, updatedAt:nowISO()});
+    this.baselines.set(raw,structuredClone(raw));
+    const previous = this.pending.get(post.id);
+    const remote = this.remote[post.id];
+    // 같은 기기에서 이미 저장한 자기 수정은 최신 revision을 이어받고, 다른 기기의 수정은 충돌로 남긴다.
+    let expected = previous?.expected ?? (baseline?.revision ?? raw.revision ?? 0);
+    if (!previous && remote && remote.writer===CLIENT_ID) expected = remote.revision;
+    this.posts[post.id]=post;
+    this.pending.set(post.id, {post, expected}); this.persistRecovery(); this.refreshStatus();
+    if(!defer) this.flush(post.id);
+  },
+  async flush(id) {
+    if(!this.owner || !this.firebaseDb || this.running.has(id) || !this.pending.has(id)) return;
+    const owner=this.owner; const entry=this.pending.get(id); const attempt={...entry, post:structuredClone(entry.post)};
+    this.running.set(id,attempt);
+    try {
+      const result=await this.firebaseDb.ref("posts/"+id).transaction(current => {
+        const rev = current ? (Number.isInteger(current.revision) ? current.revision : 0) : 0;
+        if((!current && attempt.expected!==0) || (current && rev!==attempt.expected)) return;
+        return {...attempt.post, revision:rev+1, writer:CLIENT_ID};
+      }, undefined, false);
+      if(this.owner!==owner) return;
+      if(!result.committed) {
+        const latest=this.pending.get(id)?.post || attempt.post;
+        const conflict=makeRecoveryCopy(latest);
+        this.recovery[conflict.id]=conflict;
+        this.pending.delete(id);
+        const server=result.snapshot.val();
+        if(server) this.posts[id]=this.remote[id]=normalizePost(server); else delete this.posts[id];
+        showToast("다른 기기에서 수정했습니다. 내 편집본은 복구본으로 보존했습니다 (설정 → 원고 복구).", "error");
+        if(currentPostId===id) showBoardView();
+      } else {
+        const saved=normalizePost(result.snapshot.val()); this.remote[id]=saved;
+        const latest=this.pending.get(id);
+        if(latest===entry) {this.pending.delete(id); this.posts[id]=saved;}
+        else if(latest) {latest.expected=saved.revision; latest.post.revision=saved.revision; latest.post.writer=CLIENT_ID; this.posts[id]=latest.post;}
+      }
+      this.firebaseEnabled=true;
+    } catch (err) {
+      if(this.owner===owner) {this.firebaseEnabled=false; showToast("서버 저장 실패 — 원고는 로컬 복구용으로 보존되었습니다.", "error");}
+    } finally {
+      if(this.owner===owner) {
+        this.running.delete(id); this.persistRecovery(); this.refreshStatus(); renderBoard();
+        if(this.firebaseEnabled && this.pending.has(id)) this.flush(id);
+      }
     }
   },
-
-  upsertPost(post) {
-    post.updatedAt = nowISO();
-    const normalized = normalizePost(post);
-    this.posts[normalized.id] = normalized;
-    this.saveLocal();
-    if (this.firebaseEnabled && this.firebaseDb) {
-      this.lastLocalWriteAt = Date.now();
-      this.firebaseDb.ref("posts/" + normalized.id).set(normalized).catch((e) => {
-        console.error("Firebase 저장 실패", e);
-      });
+  retry() { for(const id of this.pending.keys()) this.flush(id); },
+  deletePost(id) { const post=this.getPost(id); if(post) {post.archivedAt=post.archivedAt ? "" : nowISO(); this.upsertPost(post);} },
+  getPost(id) {if(!this.posts[id])return;const post=normalizePost(structuredClone(this.posts[id]));this.baselines.set(post,structuredClone(post));return post;},
+  allPosts() { return Object.values(this.posts).map(normalizePost).sort((a,b)=>(b.updatedAt||"").localeCompare(a.updatedAt||"")); },
+  async importRecords(records) {
+    const normalized=normalizeRecords(records); let count=0;
+    for(const [id, record] of Object.entries(normalized)) {
+      if(this.posts[id]) {
+        if(sameRecord(record,this.posts[id])) continue;
+        this.upsertPost(makeRecoveryCopy(record));
+      } else this.upsertPost({...record, revision:0, writer:""});
+      count++;
     }
-  },
-
-  deletePost(id) {
-    delete this.posts[id];
-    this.saveLocal();
-    if (this.firebaseEnabled && this.firebaseDb) {
-      this.firebaseDb.ref("posts/" + id).remove().catch((e) => console.error(e));
-    }
-  },
-
-  getPost(id) {
-    const raw = this.posts[id];
-    if (!raw) return undefined;
-    return normalizePost(raw);
-  },
-
-  allPosts() {
-    return Object.values(this.posts)
-      .map((p) => normalizePost(p))
-      .sort((a, b) => (b.updatedAt || "").localeCompare(a.updatedAt || ""));
+    this.refreshStatus(); return count;
   },
 };
 
-function setFirebaseStatus(connected, errMsg) {
-  const el = document.getElementById("firebase-status");
-  const labelEl = document.getElementById("storage-mode-label");
-  if (!el) return;
-  if (connected) {
-    el.textContent = "✓ Firebase에 연결되어 실시간 동기화 중";
-    el.style.color = "var(--green-stamp)";
-    if (labelEl) labelEl.textContent = "Firebase Realtime Database (동기화 중)";
-  } else {
-    el.textContent = errMsg
-      ? "연결 실패: " + errMsg + " — Firebase 콘솔에서 Realtime Database를 생성/활성화했는지 확인하세요."
-      : "연결되지 않음 — 로컬 저장소만 사용 중";
-    el.style.color = "var(--grey)";
-    if (labelEl) labelEl.textContent = "이 브라우저(로컬 저장소)";
-  }
+function downloadFile(name,body,type="application/json") {
+  const url=URL.createObjectURL(new Blob([body],{type})); const a=document.createElement("a");a.href=url;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
 }
-
+function makeBackup() {return {format:"writing-studio",schemaVersion:2,exportedAt:nowISO(),posts:Store.posts,recovery:Store.recovery};}
+function parseBackup(raw) {
+  if(!raw || typeof raw!=="object" || Array.isArray(raw)) throw Error("올바른 JSON 백업 파일이 아닙니다.");
+  if(raw.format && (raw.format!=="writing-studio" || raw.schemaVersion!==2)) throw Error("지원하지 않는 백업 형식입니다.");
+  const records=raw.format ? raw.posts : raw;
+  if(!records || typeof records!=="object" || Array.isArray(records)) throw Error("원고 목록이 없습니다.");
+  if(Object.keys(records).some(id=>!validRecordId(id)||!records[id]||typeof records[id]!=="object"||Array.isArray(records[id])||typeof records[id].title!=="string")) throw Error("백업 안에 잘못된 원고 항목이 있습니다.");
+  return normalizeRecords(records);
+}
 // ============================================================
 // 토스트 알림
 // ============================================================
@@ -309,10 +332,22 @@ function showToast(msg, type = "info") {
 // ============================================================
 // API 호출 헬퍼
 // ============================================================
+async function authHeaders() {
+  if(!Store.owner) throw Error("로그인이 필요합니다.");
+  return {"Content-Type":"application/json", Authorization:"Bearer "+await Store.owner.getIdToken()};
+}
+function recordUsage(data, type) {
+  if (!Store.owner) return;
+  const key="writing_usage_"+Store.owner.uid; const date=new Date().toLocaleDateString("sv-SE");
+  const all=readLocal(key); const daily=all[date]||{calls:0,input:0,output:0,search:0};
+  daily.calls++; daily.input+=data.usage?.input_tokens||0; daily.output+=data.usage?.output_tokens||0; daily.search+=data.usage?.server_tool_use?.web_search_requests||0; all[date]=daily;
+  try{localStorage.setItem(key,JSON.stringify(all));}catch{};
+  const el=document.getElementById("usage-status");if(el)el.textContent=`오늘 성공 ${daily.calls}건 · 입력 ${daily.input} / 출력 ${daily.output} 토큰 · 검색 ${daily.search}회 (현재 기기)`;
+}
 async function callClaude(messages, systemPrompt, maxTokens) {
   const res = await fetch("/api/claude", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: await authHeaders(),
     body: JSON.stringify({
       messages,
       system: systemPrompt,
@@ -323,6 +358,7 @@ async function callClaude(messages, systemPrompt, maxTokens) {
   if (!res.ok) {
     throw new Error(data.error || "AI 호출 실패");
   }
+  recordUsage(data);
   const textBlocks = (data.content || []).filter((c) => c.type === "text").map((c) => c.text);
   return textBlocks.join("\n");
 }
@@ -330,13 +366,14 @@ async function callClaude(messages, systemPrompt, maxTokens) {
 async function callSearch(query, instruction) {
   const res = await fetch("/api/search", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: await authHeaders(),
     body: JSON.stringify({ query, instruction }),
   });
   const data = await res.json();
   if (!res.ok) {
     throw new Error(data.error || "검색 호출 실패");
   }
+  recordUsage(data);
   const textBlocks = (data.content || []).filter((c) => c.type === "text").map((c) => c.text);
   // 출처 추출 (web_search_tool_result 안의 citations 등에서)
   const sources = [];
@@ -355,18 +392,67 @@ async function callSearch(query, instruction) {
 // ============================================================
 let currentPostId = null;
 let boardSearchTerm = "";
+function optionsFor(options, selected) {return options.map(v=>`<option value="${escapeHtml(v)}" ${v===selected?"selected":""}>${escapeHtml(v)}</option>`).join("");}
+function refreshProjectOptions() {
+  const projects=[...new Set([...PROJECT_SEEDS,...Store.allPosts().map(p=>p.project).filter(Boolean)])].sort();
+  const filter=document.getElementById("project-filter"), value=filter.value;
+  filter.innerHTML='<option value="">모든 프로젝트</option>'+optionsFor(projects,value); filter.value=projects.includes(value)?value:"";
+  document.getElementById("project-options").innerHTML=optionsFor(projects);
+}
+let editingAssetId=null;
+function showKnowledgeView() {
+  currentPostId=null; document.getElementById("board-view").classList.add("hidden");document.getElementById("post-view").classList.add("hidden");document.getElementById("knowledge-view").classList.remove("hidden");renderKnowledge();
+}
+function renderKnowledge() {
+  const term=document.getElementById("asset-search").value.trim().toLowerCase();
+  const archived=document.getElementById("asset-archive-filter").checked;
+  const assets=Store.allPosts().filter(p=>p.kind==='asset'&&Boolean(p.archivedAt)===archived && [p.title,p.project,p.assetContent,p.assetType,p.assetSource].join(" ").toLowerCase().includes(term));
+  const list=document.getElementById("knowledge-list"); list.innerHTML="";
+  for(const asset of assets) {
+    const el=document.createElement("article");el.className="panel-card asset-card";
+    el.innerHTML=`<small>${escapeHtml(asset.assetType)} · ${escapeHtml(asset.project||"미분류")}</small><h3>${escapeHtml(asset.title||"제목 없음")}</h3><p>${escapeHtml(asset.assetContent)}</p><div class="hint">${escapeHtml(asset.assetSource)}</div><div class="panel-tools"><button class="btn btn-secondary btn-small asset-edit">편집</button><button class="btn btn-danger-ghost btn-small asset-archive">${asset.archivedAt?"보관 해제":"보관"}</button></div>`;
+    el.querySelector('.asset-edit').onclick=()=>editAsset(asset.id);
+    el.querySelector('.asset-archive').onclick=()=>{if(confirm(asset.archivedAt?"자산을 보관 해제할까요?":"자산을 보관하시겠습니까? 백업에는 남습니다.")){Store.deletePost(asset.id);renderKnowledge();}};
+    list.appendChild(el);
+  }
+  if(!assets.length)list.textContent="아직 등록된 지식 자산이 없습니다.";
+}
+function editAsset(id=null) {
+  const asset=id?Store.getPost(id):emptyPost(); editingAssetId=id;
+  document.getElementById("asset-title").value=asset.title;
+  document.getElementById("asset-type").innerHTML=optionsFor(ASSET_TYPES,asset.assetType);
+  document.getElementById("asset-project").value=asset.project;
+  document.getElementById("asset-content").value=asset.assetContent;
+  document.getElementById("asset-source").value=asset.assetSource;
+  document.getElementById("asset-editor").classList.remove("hidden");document.getElementById("asset-title").focus();
+}
+function saveAsset() {
+  const title=document.getElementById("asset-title").value.trim(), content=document.getElementById("asset-content").value.trim();
+  if(!title||!content){showToast("제목과 내용을 입력하세요.","error");return;}
+  const asset=editingAssetId?Store.getPost(editingAssetId):emptyPost();
+  if(!asset)return;
+  Store.upsertPost({...asset,kind:"asset",title,assetType:document.getElementById("asset-type").value,project:document.getElementById("asset-project").value.trim(),assetContent:content,assetSource:document.getElementById("asset-source").value.trim()});
+  document.getElementById("asset-editor").classList.add("hidden");renderKnowledge();refreshProjectOptions();showToast("지식 자산 저장을 요청했습니다.");
+}
+function openAssetForPost(post) {
+  const assets=Store.allPosts().filter(p=>p.kind==='asset'&&!p.archivedAt);
+  if(!assets.length){showToast("먼저 지식 자산을 등록하세요.");return;}
+  return assets;
+}
 
 function renderBoard() {
   const board = document.getElementById("board");
   board.innerHTML = "";
-
+  refreshProjectOptions();
+  const project=document.getElementById("project-filter").value, type=document.getElementById("type-filter").value, archived=document.getElementById("archive-filter").checked;
   const allPosts = Store.allPosts().filter((p) => {
+    if (p.kind === "asset" || Boolean(p.archivedAt)!==archived || (project && p.project!==project) || (type && p.contentType!==type)) return false;
     if (!boardSearchTerm) return true;
     const term = boardSearchTerm.toLowerCase();
     return (
       (p.title || "").toLowerCase().includes(term) ||
       (p.ideaChosen || "").toLowerCase().includes(term) ||
-      (p.ideaSeed || "").toLowerCase().includes(term)
+      [p.ideaSeed,p.project,p.tags,p.contentType,p.knowhowNotes].join(" ").toLowerCase().includes(term)
     );
   });
 
@@ -402,7 +488,7 @@ function renderBoard() {
         card.innerHTML = `
           <div class="post-card-title ${isUntitled ? "untitled" : ""}">${escapeHtml(titleText)}</div>
           <div class="post-card-meta">
-            <span>${formatDate(post.updatedAt)}</span>
+            <span>${escapeHtml(post.project || "미분류")} · ${escapeHtml(post.contentType)}</span><span>${formatDate(post.updatedAt)}</span>
           </div>
         `;
         card.addEventListener("click", () => openPost(post.id));
@@ -416,10 +502,9 @@ function renderBoard() {
 }
 
 function escapeHtml(str) {
-  const div = document.createElement("div");
-  div.textContent = str;
-  return div.innerHTML;
+  return String(str??"").replace(/[&<>"']/g,ch=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[ch]));
 }
+function safeUrl(raw) {try{const url=new URL(raw);return ["https:","http:"].includes(url.protocol)?url.href:"#";}catch{return "#";}}
 
 function formatDate(iso) {
   if (!iso) return "";
@@ -433,12 +518,14 @@ function formatDate(iso) {
 function showBoardView() {
   document.getElementById("board-view").classList.remove("hidden");
   document.getElementById("post-view").classList.add("hidden");
+  document.getElementById("knowledge-view").classList.add("hidden");
   currentPostId = null;
   renderBoard();
 }
 
 function openPost(id) {
-  currentPostId = id;
+  currentPostId = id; activeStageTab=Store.getPost(id)?.stage||"idea";
+  document.getElementById("knowledge-view").classList.add("hidden");
   document.getElementById("board-view").classList.add("hidden");
   document.getElementById("post-view").classList.remove("hidden");
   renderPostView();
@@ -446,6 +533,8 @@ function openPost(id) {
 
 function createNewPost() {
   const post = emptyPost();
+  post.project=document.getElementById("project-filter").value;
+  post.contentType=document.getElementById("type-filter").value||"블로그";
   post.seoChecklist = defaultSeoChecklist();
   post.publishChecklist = defaultPublishChecklist();
   Store.upsertPost(post);
@@ -462,6 +551,11 @@ function renderPostView() {
   if (!post) { showBoardView(); return; }
 
   document.getElementById("post-title-input").value = post.title || "";
+  document.getElementById("post-project").value=post.project;
+  document.getElementById("post-type").innerHTML=optionsFor(POST_TYPES,post.contentType);
+  document.getElementById("post-tags").value=post.tags;
+  document.getElementById("post-audience").value=post.audience;
+  document.getElementById("btn-delete-post").textContent=post.archivedAt?"보관 해제":"보관";
 
   const stageSelect = document.getElementById("post-stage-select");
   stageSelect.innerHTML = STAGES.map((s) => `<option value="${s.id}">${s.label}</option>`).join("");
@@ -511,13 +605,12 @@ function renderStagePanels(post) {
     done: renderDonePanel,
   };
 
-  STAGES.forEach((s) => {
-    const container = document.getElementById(`panel-${s.id}`);
-    if (renderers[s.id]) renderers[s.id](container, post);
-  });
+  const container=document.getElementById(`panel-${activeStageTab}`);
+  if (renderers[activeStageTab]) renderers[activeStageTab](container,post);
 }
 
 function saveAndRefresh(post, skipFullRerender) {
+  clearTimeout(_debounceTimers[post.id]);delete _debounceTimers[post.id];
   Store.upsertPost(post);
   if (!skipFullRerender) renderBoard();
 }
@@ -530,18 +623,26 @@ const _debounceTimers = {};
 function saveAndRefreshDebounced(post, delay = 500) {
   const key = post.id;
   if (_debounceTimers[key]) clearTimeout(_debounceTimers[key]);
-  _debounceTimers[key] = setTimeout(() => {
-    delete _debounceTimers[key];
-    Store.upsertPost(post);
-  }, delay);
+  Store.upsertPost(post,true);
+  _debounceTimers[key] = setTimeout(() => {delete _debounceTimers[key];Store.flush(key);}, delay);
 }
 
+function publishProblems(post) {
+  const issues=[];
+  if(!post.editedContent.trim()) issues.push("최종 본문이 비어 있습니다.");
+  if(post.researchQueries.length&&!post.verifyItems.length) issues.push("리서치가 있는 원고에는 검증 항목을 등록하세요.");
+  if(post.verifyItems.some(i=>!["ok","excluded"].includes(i.status)||!String(i.note||"").trim())) issues.push("사실 검증: 모든 항목을 근거와 함께 확인하거나 본문에서 제외하세요.");
+  if(!post.publishChecklist.length||post.publishChecklist.some(i=>!i.checked)) issues.push("발행 점검표를 완료하세요.");
+  if(!post.publishPlatform.trim()||!/^https?:\/\//i.test(post.publishUrl.trim())) issues.push("발행 플랫폼과 실제 발행 URL을 입력하세요.");
+  return issues;
+}
 function advanceStage(post, nextStageId) {
+  if(nextStageId==='done') { const problems=publishProblems(post);if(problems.length){showToast(problems.join(" / "),"error");return false;} post.publishedAt ||= nowISO(); }
   post.stage = nextStageId;
   saveAndRefresh(post);
   activeStageTab = nextStageId;
   renderPostView();
-  showToast(`'${STAGES.find(s=>s.id===nextStageId).label}' 단계로 이동했습니다.`, "success");
+  showToast(`'${STAGES.find(s=>s.id===nextStageId).label}' 단계로 이동했습니다.`, "success");return true;
 }
 
 function nextStageId(currentId) {
@@ -650,7 +751,7 @@ function renderIdeaPanel(container, post) {
     listEl.innerHTML = `<div class="empty-column-hint">아직 추천받은 주제가 없습니다.</div>`;
   } else {
     listEl.innerHTML = post.ideaCandidates.map((c) => `
-      <div class="idea-item ${post.ideaChosen === c.text ? "picked" : ""}" data-id="${c.id}">
+      <div class="idea-item ${post.ideaChosen === c.text ? "picked" : ""}" data-id="${escapeHtml(c.id)}">
         <div class="idea-item-text">
           <div>${escapeHtml(c.text)}</div>
           <div class="hint">${escapeHtml(c.score || "")}</div>
@@ -757,11 +858,11 @@ function renderResearchPanel(container, post) {
         <div class="source-card-note" style="white-space:pre-wrap;">${escapeHtml(entry.result)}</div>
         ${(entry.sources || []).length > 0 ? `
           <div style="margin-top:8px; display:flex; flex-direction:column; gap:4px;">
-            ${entry.sources.map((s) => `<a href="${escapeHtml(s.url)}" target="_blank" rel="noopener noreferrer" style="font-size:11.5px;">↗ ${escapeHtml(s.title)}</a>`).join("")}
+            ${entry.sources.map((s) => `<a href="${escapeHtml(safeUrl(s.url))}" target="_blank" rel="noopener noreferrer" style="font-size:11.5px;">↗ ${escapeHtml(s.title)}</a>`).join("")}
           </div>
         ` : ""}
         <div class="hint" style="margin-top:6px;">${formatDate(entry.createdAt)}</div>
-        <button class="btn btn-small btn-danger-ghost remove-research-btn" data-id="${entry.id}" style="margin-top:8px;">기록 삭제</button>
+        <button class="btn btn-small btn-danger-ghost remove-research-btn" data-id="${escapeHtml(entry.id)}" style="margin-top:8px;">기록 삭제</button>
       </div>
     `).join("");
     historyEl.querySelectorAll(".remove-research-btn").forEach((btn) => {
@@ -819,15 +920,16 @@ function renderVerifyPanel(container, post) {
       <div class="verify-row">
         <div>
           <div style="font-size:13.5px; margin-bottom:6px;">${escapeHtml(item.claim)}</div>
-          <input class="field verify-note-input" data-id="${item.id}" placeholder="확인 메모 (출처, 근거 등)" value="${escapeHtml(item.note || "")}" style="font-size:12px; padding:6px 10px;" />
+          <input class="field verify-note-input" data-id="${escapeHtml(item.id)}" placeholder="확인 메모 (출처, 근거 등)" value="${escapeHtml(item.note || "")}" style="font-size:12px; padding:6px 10px;" />
         </div>
         <div style="display:flex; flex-direction:column; gap:5px;">
-          <select class="verify-status ${item.status}" data-id="${item.id}">
+          <select class="verify-status ${escapeHtml(item.status)}" data-id="${escapeHtml(item.id)}">
             <option value="unchecked" ${item.status === "unchecked" ? "selected" : ""}>미확인</option>
             <option value="ok" ${item.status === "ok" ? "selected" : ""}>✓ 확인됨</option>
             <option value="fail" ${item.status === "fail" ? "selected" : ""}>✗ 오류발견</option>
+            <option value="excluded" ${item.status === "excluded" ? "selected" : ""}>본문에서 제외</option>
           </select>
-          <button class="btn btn-small btn-danger-ghost remove-claim-btn" data-id="${item.id}">삭제</button>
+          <button class="btn btn-small btn-danger-ghost remove-claim-btn" data-id="${escapeHtml(item.id)}">삭제</button>
         </div>
       </div>
     `).join("");
@@ -862,8 +964,9 @@ function renderVerifyPanel(container, post) {
     const total = post.verifyItems.length;
     const ok = post.verifyItems.filter((i) => i.status === "ok").length;
     const fail = post.verifyItems.filter((i) => i.status === "fail").length;
+    const excluded=post.verifyItems.filter(i=>i.status==="excluded").length;
     container.querySelector("#verify-progress").textContent =
-      total === 0 ? "검증 항목이 없습니다." : `전체 ${total}건 중 확인됨 ${ok}건, 오류발견 ${fail}건, 미확인 ${total - ok - fail}건`;
+      total === 0 ? "검증 항목이 없습니다." : `전체 ${total}건 중 확인됨 ${ok}건, 오류발견 ${fail}건, 제외 ${excluded}건, 미확인 ${total - ok - fail - excluded}건`;
   }
 
   container.querySelector("#btn-add-claim").addEventListener("click", () => {
@@ -927,6 +1030,7 @@ function renderKnowhowPanel(container, post) {
       </div>
       <textarea id="knowhow-notes" class="field" style="min-height:220px;" placeholder="예: 실제로 이의신청을 처리하면서 민원인들이 가장 많이 오해하는 부분은...">${escapeHtml(post.knowhowNotes)}</textarea>
       <div class="hint" id="knowhow-charcount"></div>
+    <div class="panel-tools"><select id="knowhow-asset" class="field" aria-label="지식 자산"><option value="">지식 자산 선택</option>${Store.allPosts().filter(p=>p.kind==='asset'&&!p.archivedAt).map(p=>`<option value="${escapeHtml(p.id)}">${escapeHtml(p.assetType+' · '+p.title)}</option>`).join("")}</select><button class="btn btn-secondary" id="btn-insert-asset">본문에 가져오기</button><button id="btn-knowhow-save-asset" class="btn btn-secondary">이 메모를 자산으로 저장</button></div>
       <div class="panel-tools" style="margin-top:14px;">
         <button id="btn-knowhow-next" class="btn btn-primary">노하우 정리 완료 → AI 초고 작성으로 이동</button>
       </div>
@@ -944,6 +1048,16 @@ function renderKnowhowPanel(container, post) {
     updateCount();
   });
 
+  container.querySelector("#btn-insert-asset").addEventListener("click",()=>{
+    const asset=Store.getPost(container.querySelector("#knowhow-asset").value);if(!asset||asset.kind!=="asset")return;
+    post.knowhowNotes += (post.knowhowNotes?"\n\n":"") + `[${asset.assetType}: ${asset.title}]\n${asset.assetContent}${asset.assetSource?"\n출처: "+asset.assetSource:""}`;
+    textarea.value=post.knowhowNotes;saveAndRefresh(post,true);updateCount();
+  });
+  container.querySelector("#btn-knowhow-save-asset").addEventListener("click",()=>{
+    if(!post.knowhowNotes.trim()){showToast("메모를 먼저 입력하세요.","error");return;}
+    const title=prompt("지식 자산 제목",post.title||"나의 노하우");if(!title?.trim())return;
+    Store.upsertPost({...emptyPost(),kind:"asset",title:title.trim(),project:post.project,assetType:"나의 경험",assetContent:post.knowhowNotes,assetSource:"출처 원고: "+(post.title||post.id)});showToast("지식 자산 저장을 요청했습니다.");
+  });
   container.querySelector("#btn-knowhow-next").addEventListener("click", () => {
     if (post.knowhowNotes.trim().length < 30) {
       showToast("노하우/경험 내용이 너무 짧습니다. 조금 더 보강하는 것을 권장합니다.", "error");
@@ -956,9 +1070,13 @@ function renderKnowhowPanel(container, post) {
 // 5단계: AI 초고
 // ============================================================
 function buildDefaultDraftPrompt(post) {
-  const research = post.researchQueries.map((q) => `- ${q.query}: ${q.result}`).join("\n");
-  const verified = post.verifyItems.filter((i) => i.status === "ok").map((i) => `- ${i.claim} (${i.note || "확인됨"})`).join("\n");
-  return `다음 정보를 바탕으로 블로그 글 초고를 작성해줘.
+  const research = post.verifyItems.filter(i=>i.status==="ok"&&i.note).map(i=>i.note).join("\n");
+  const verified = post.verifyItems.filter((i) => i.status === "ok" && i.note).map((i) => `- ${i.claim} (${i.note || "확인됨"})`).join("\n");
+  const style={"블로그":"검색 의도에 맞는 명확한 소제목과 실용적 설명", "칼럼":"흐름 있는 논지와 필자 고유 관점, 근거 및 독자에게 남길 핵심 문장", "학술·연구":"객관적 학술 문체, 확인된 문헌·인용 및 근거의 한계 명시", "에세이":"경험과 성찰 중심의 자연스러운 서사", "도서 원고":"앞뒤 장과 이어지는 구성과 핵심 메시지", "강의·교재":"학습목표, 개념, 사례, 실습 및 정리", "코칭 프로그램":"대상, 목표, 회기별 활동, 코칭 질문 및 평가"}[post.contentType]||"독자와 목적에 적합한 구성";
+  return `다음 정보를 바탕으로 ${post.contentType} 초고를 작성해줘.
+[프로젝트] ${post.project||"미분류"}
+[독자] ${post.audience||"일반 독자"}
+[글의 구성] ${style}
 
 [주제]
 ${post.ideaChosen}
@@ -966,18 +1084,18 @@ ${post.ideaChosen}
 [검증된 사실/자료]
 ${verified || "(없음)"}
 
-[리서치 참고자료]
+[확인된 근거의 출처 메모]
 ${research || "(없음)"}
 
 [글쓴이의 실제 경험/노하우 — 반드시 본문에 자연스럽게 녹여서 포함할 것]
 ${post.knowhowNotes}
 
 [작성 지침]
-- 독자가 실제로 검색해서 들어왔을 때 원하는 답을 빠르게 찾을 수 있도록 h2/h3 소제목 구조로 작성
+- 글의 유형과 독자에게 맞는 구조와 문체로 작성
 - 글쓴이의 실제 경험/노하우 부분은 일반론이 아니라 구체적인 사례처럼 자연스럽게 통합
-- 검증되지 않은 사실은 단정적으로 쓰지 말 것
+- 확인된 사실만 쓰고, 존재하지 않는 논문·사례·통계·인용을 생성하지 말 것. 검증되지 않은 사실은 [확인 필요] 표시; 제외된 주장은 쓰지 말 것.
 - 표나 체크리스트를 활용해 정보를 구조화
-- 분량은 1500~2500자 내외
+- 별도 분량 지시가 없으면 1500~2500자 내외
 - 마크다운 형식으로 작성 (h2는 ##, h3는 ###)`;
 }
 
@@ -1078,7 +1196,7 @@ function renderDraftPanel(container, post) {
       <div class="source-card">
         <div class="hint">${formatDate(h.createdAt)}</div>
         <div class="source-card-note" style="white-space:pre-wrap; max-height:120px; overflow-y:auto;">${escapeHtml(h.output.slice(0, 300))}${h.output.length > 300 ? "…" : ""}</div>
-        <button class="btn btn-small btn-secondary restore-draft-btn" data-id="${h.id}" style="margin-top:8px;">이 버전으로 복원</button>
+        <button class="btn btn-small btn-secondary restore-draft-btn" data-id="${escapeHtml(h.id)}" style="margin-top:8px;">이 버전으로 복원</button>
       </div>
     `).join("");
     historyListEl.querySelectorAll(".restore-draft-btn").forEach((btn) => {
@@ -1094,6 +1212,9 @@ function renderDraftPanel(container, post) {
   }
 
   container.querySelector("#btn-draft-next").addEventListener("click", () => {
+    if(post.editedContent && post.editedContent!==post.draftOutput) {
+      if(confirm("기존 편집본을 보존하고 선택한 초고를 편집 화면에 반영할까요? 취소하면 기존 편집본을 계속 사용합니다.")){saveRevision(post,"초고 교체 전");post.editedContent=post.draftOutput;}
+    } else if(!post.editedContent) post.editedContent=post.draftOutput;
     advanceStage(post, "edit");
   });
 }
@@ -1101,6 +1222,10 @@ function renderDraftPanel(container, post) {
 // ============================================================
 // 6단계: 수정·보강
 // ============================================================
+function saveRevision(post, reason) {
+  if(!post.editedContent.trim()) return;
+  post.editHistory.push({id:uid(),text:post.editedContent,reason,createdAt:nowISO()});
+}
 function renderEditPanel(container, post) {
   if (!post.editedContent && post.draftOutput) post.editedContent = post.draftOutput;
   container.innerHTML = `
@@ -1111,11 +1236,13 @@ function renderEditPanel(container, post) {
           <p class="panel-desc">AI 초고를 자유롭게 고치세요. 문장을 다듬고, 어색한 부분을 손보고, 빠진 정보를 채워주세요.</p>
         </div>
         <div class="panel-tools">
-          <button id="btn-ai-improve" class="btn btn-secondary btn-small">AI에게 다듬어달라고 요청</button>
+          <button id="btn-save-version" class="btn btn-secondary btn-small">편집본 보존</button><button id="btn-ai-improve" class="btn btn-secondary btn-small">AI에게 다듬어달라고 요청</button>
         </div>
       </div>
       <textarea id="edited-content" class="field" style="min-height:420px; font-size:13.5px; line-height:1.8;">${escapeHtml(post.editedContent)}</textarea>
       <div class="meta-bar"><span id="edit-charcount"></span></div>
+      <div id="edit-proposal" class="hidden proposal-panel"></div>
+      <details><summary>편집 이력 (${post.editHistory.length}건)</summary><div id="edit-versions"></div></details>
     </div>
 
     <div class="panel-card">
@@ -1143,6 +1270,13 @@ function renderEditPanel(container, post) {
     saveAndRefreshDebounced(post);
   });
 
+  const versions=container.querySelector("#edit-versions");
+  for(const v of [...post.editHistory].reverse()){
+    const item=document.createElement("div");item.className="source-card";
+    item.innerHTML=`<div class="hint">${escapeHtml(v.reason||"편집본")} · ${formatDate(v.createdAt)}</div><details><summary>본문 보기</summary><pre class="version-content">${escapeHtml(v.text||"")}</pre></details><button class="btn btn-secondary btn-small">이 버전 복원</button>`;
+    item.querySelector("button").onclick=()=>{if(!confirm("현재 본문을 보존한 뒤 이 버전으로 복원할까요?"))return;saveRevision(post,"복원 전");post.editedContent=v.text;saveAndRefresh(post,true);renderEditPanel(container,post);};versions.appendChild(item);
+  }
+  container.querySelector("#btn-save-version").onclick=()=>{saveRevision(post,"수동 보존");saveAndRefresh(post,true);renderEditPanel(container,post);showToast("편집본을 기록했습니다.");};
   container.querySelector("#btn-ai-improve").addEventListener("click", async () => {
     const instruction = prompt("AI에게 어떤 식으로 다듬어달라고 요청할까요? (예: 도입부를 더 흥미롭게, 문장을 더 간결하게)");
     if (!instruction) return;
@@ -1151,12 +1285,13 @@ function renderEditPanel(container, post) {
     btn.textContent = "다듬는 중…";
     try {
       const system = "너는 한국어 글쓰기 편집자다. 사용자가 제공한 본문을 요청한 방향으로만 수정하고, 의미나 사실을 바꾸지 않는다. 결과는 수정된 본문 전체만 출력한다.";
-      const userMsg = `요청: ${instruction}\n\n[원문]\n${post.editedContent}`;
+      const inputText=post.editedContent;
+      const userMsg = `요청: ${instruction}\n\n[원문]\n${inputText}`;
       const improved = await callClaude([{ role: "user", content: userMsg }], system, 4096);
-      post.editedContent = improved;
-      saveAndRefresh(post, true);
-      renderEditPanel(container, post);
-      showToast("AI가 본문을 다듬었습니다. 결과를 확인하세요.", "success");
+      const proposal=container.querySelector("#edit-proposal");proposal.classList.remove("hidden");
+      proposal.innerHTML=`<h3>AI 수정 제안</h3><div class="proposal-grid"><section><h4>AI 요청 당시 원고</h4><pre>${escapeHtml(inputText)}</pre></section><section><h4>수정 제안 (선택적으로 편집 가능)</h4><textarea class="field" id="proposal-text" rows="15">${escapeHtml(improved)}</textarea></section></div><div class="panel-tools"><button class="btn btn-primary" id="proposal-apply">수정안 채택</button><button class="btn btn-secondary" id="proposal-discard">폐기</button></div>`;
+      proposal.querySelector("#proposal-apply").onclick=()=>{const latest=Store.getPost(post.id);if(!latest)return;if(latest.editedContent!==inputText&&!confirm("AI 요청 뒤 원고가 변경되었습니다. 현재 원고를 버전으로 보존한 뒤 이 수정안을 채택할까요?"))return;saveRevision(latest,"AI 수정 전");latest.editedContent=proposal.querySelector("#proposal-text").value;saveAndRefresh(latest,true);renderEditPanel(container,latest);};
+      proposal.querySelector("#proposal-discard").onclick=()=>proposal.classList.add("hidden");showToast("원고를 변경하지 않았습니다. 비교 후 채택하세요.","success");
     } catch (e) {
       showToast("오류: " + e.message, "error");
     } finally {
@@ -1243,9 +1378,9 @@ function renderSeoPanel(container, post) {
     const el = container.querySelector("#seo-checklist");
     el.innerHTML = post.seoChecklist.map((item) => `
       <div class="checklist-item ${item.checked ? "checked" : ""}">
-        <input type="checkbox" data-id="${item.id}" ${item.checked ? "checked" : ""} />
+        <input type="checkbox" data-id="${escapeHtml(item.id)}" ${item.checked ? "checked" : ""} />
         <span class="checklist-text">${escapeHtml(item.text)}</span>
-        <button class="checklist-remove" data-id="${item.id}">✕</button>
+        <button class="checklist-remove" data-id="${escapeHtml(item.id)}">✕</button>
       </div>
     `).join("");
     el.querySelectorAll("input[type=checkbox]").forEach((cb) => {
@@ -1310,7 +1445,7 @@ function renderPublishPanel(container, post) {
         <button id="btn-copy-content" class="btn btn-secondary btn-small" style="margin-top:8px;">본문 클립보드로 복사</button>
       </div>
       <div class="panel-tools" style="margin-top:14px;">
-        <button id="btn-publish-next" class="btn btn-primary">발행 완료 처리</button>
+        <button id="btn-export-markdown" class="btn btn-secondary">원고 Markdown 저장</button><button id="btn-publish-next" class="btn btn-primary">발행 완료 처리</button>
       </div>
     </div>
   `;
@@ -1319,9 +1454,9 @@ function renderPublishPanel(container, post) {
     const el = container.querySelector("#publish-checklist");
     el.innerHTML = post.publishChecklist.map((item) => `
       <div class="checklist-item ${item.checked ? "checked" : ""}">
-        <input type="checkbox" data-id="${item.id}" ${item.checked ? "checked" : ""} />
+        <input type="checkbox" data-id="${escapeHtml(item.id)}" ${item.checked ? "checked" : ""} />
         <span class="checklist-text">${escapeHtml(item.text)}</span>
-        <button class="checklist-remove" data-id="${item.id}">✕</button>
+        <button class="checklist-remove" data-id="${escapeHtml(item.id)}">✕</button>
       </div>
     `).join("");
     el.querySelectorAll("input[type=checkbox]").forEach((cb) => {
@@ -1359,8 +1494,8 @@ function renderPublishPanel(container, post) {
     navigator.clipboard.writeText(post.editedContent).then(() => showToast("본문을 클립보드에 복사했습니다.", "success"));
   });
 
+  container.querySelector("#btn-export-markdown").onclick=()=>downloadFile((post.title||"원고").replace(/[\\/:*?"<>|]/g,"_")+".md",post.editedContent,"text/markdown;charset=utf-8");
   container.querySelector("#btn-publish-next").addEventListener("click", () => {
-    post.publishedAt = nowISO();
     advanceStage(post, "done");
   });
 }
@@ -1377,7 +1512,7 @@ function renderDonePanel(container, post) {
           <p class="panel-desc">발행일: ${formatDate(post.publishedAt) || "기록 없음"} · 플랫폼: ${escapeHtml(post.publishPlatform) || "미기록"}</p>
         </div>
       </div>
-      ${post.publishUrl ? `<a href="${escapeHtml(post.publishUrl)}" target="_blank" rel="noopener noreferrer" class="btn btn-secondary">발행된 글 보기 ↗</a>` : ""}
+      ${post.publishUrl ? `<a href="${escapeHtml(safeUrl(post.publishUrl))}" target="_blank" rel="noopener noreferrer" class="btn btn-secondary">발행된 글 보기 ↗</a>` : ""}
     </div>
 
     <div class="panel-card">
@@ -1395,8 +1530,34 @@ function renderDonePanel(container, post) {
 // 전역 이벤트 바인딩 & 초기화
 // ============================================================
 function initApp() {
-  Store.loadLocal();
-  Store.tryInitFirebase();
+  const el=id=>document.getElementById(id);
+  const loginStatus=el("login-status");
+  el("type-filter").innerHTML='<option value="">모든 유형</option>'+optionsFor(POST_TYPES);
+  try {
+    firebase.initializeApp(DEFAULT_FIREBASE_CONFIG);
+    const auth=firebase.auth();
+    auth.setPersistence(firebase.auth.Auth.Persistence.SESSION).then(()=>{
+      auth.onAuthStateChanged(async user=>{
+        if(!user){Store.clearSession();el("app").classList.add("hidden");el("board").replaceChildren();el("stage-panels").replaceChildren();el("knowledge-list").replaceChildren();el("settings-modal").classList.add("hidden");el("login-view").classList.remove("hidden");return;}
+        loginStatus.textContent="계정 및 저장소 확인 중...";
+        try {await Store.login(user);el("login-password").value="";el("login-view").classList.add("hidden");el("app").classList.remove("hidden");showBoardView();}
+        catch(e){loginStatus.textContent=e.message;await auth.signOut();}
+      });
+      el("login-form").onsubmit=async e=>{e.preventDefault();el("btn-login").disabled=true;try{await auth.signInWithEmailAndPassword(el("login-email").value.trim(),el("login-password").value);}catch{loginStatus.textContent="로그인 실패: 이메일, 비밀번호 또는 Firebase 설정을 확인하세요.";}finally{el("btn-login").disabled=false;}};
+    }).catch(()=>{loginStatus.textContent="인증 세션 초기화 실패";});
+    el("btn-logout").onclick=async()=>{if(Store.pending.size&&!confirm("아직 서버 저장을 확인하지 못한 내용이 로컬 복구용으로 남습니다. 로그아웃할까요?"))return;Store.persistRecovery();await auth.signOut();};
+  }catch{loginStatus.textContent="Firebase 설정 또는 연결을 확인하세요.";}
+  el("btn-knowledge").onclick=showKnowledgeView;
+  el("btn-knowledge-back").onclick=showBoardView;
+  el("asset-search").oninput=renderKnowledge;el("asset-archive-filter").onchange=renderKnowledge;
+  el("btn-add-asset").onclick=()=>editAsset();
+  el("btn-save-asset").onclick=saveAsset;
+  el("btn-cancel-asset").onclick=()=>el("asset-editor").classList.add("hidden");
+  for(const id of ["project-filter","type-filter","archive-filter"])el(id).onchange=renderBoard;
+  for(const [id,key] of [["post-project","project"],["post-type","contentType"],["post-tags","tags"],["post-audience","audience"]])el(id).onchange=e=>{const post=Store.getPost(currentPostId);if(post){post[key]=e.target.value.trim();saveAndRefresh(post,true);renderBoard();}};
+  el("btn-retry-sync").onclick=()=>Store.retry();
+  el("btn-recover-local").onclick=async()=>{if(!Object.keys(Store.recovery).length){showToast("복구할 원고가 없습니다.");return;}if(!confirm("복구 자료를 가져오며, 기존 원고와 충돌하는 경우 별도 복구본을 만듭니다. 계속할까요?"))return;const records={...Store.recovery};const count=await Store.importRecords(records);Store.recovery={};localStorage.setItem(Store.localKey()+":legacy-reviewed","1");Store.persistRecovery();Store.refreshStatus();renderBoard();showToast(`${count}건 복구 저장 요청 · 서버 저장 상태를 확인하세요.`);};
+  window.addEventListener("online",()=>Store.retry());window.addEventListener("beforeunload",e=>{if(Store.pending.size){Store.persistRecovery();e.preventDefault();e.returnValue="";}});
 
   document.getElementById("btn-new-post").addEventListener("click", createNewPost);
   document.getElementById("btn-back").addEventListener("click", showBoardView);
@@ -1411,19 +1572,13 @@ function initApp() {
   document.getElementById("post-stage-select").addEventListener("change", (e) => {
     const post = Store.getPost(currentPostId);
     if (!post) return;
-    post.stage = e.target.value;
-    activeStageTab = e.target.value;
-    saveAndRefresh(post);
-    renderPostView();
+    if(!advanceStage(post,e.target.value)) renderPostView();
   });
 
   document.getElementById("btn-delete-post").addEventListener("click", () => {
     if (!currentPostId) return;
-    if (confirm("이 글의 모든 작업 내역이 삭제됩니다. 계속하시겠습니까?")) {
-      Store.deletePost(currentPostId);
-      showBoardView();
-      showToast("글을 삭제했습니다.", "success");
-    }
+    const post=Store.getPost(currentPostId);if(!post)return;
+    if(confirm(post.archivedAt?"보관을 해제할까요?":"이 글을 보관함으로 이동할까요?")){Store.deletePost(currentPostId);showBoardView();showToast("보관 상태를 변경했습니다.");}
   });
 
   document.getElementById("search-box").addEventListener("input", (e) => {
@@ -1433,7 +1588,8 @@ function initApp() {
 
   // 설정 모달
   document.getElementById("btn-settings").addEventListener("click", () => {
-    document.getElementById("settings-modal").classList.remove("hidden");
+    document.getElementById("settings-modal").classList.remove("hidden");Store.refreshStatus();
+    const day=new Date().toLocaleDateString("sv-SE"), usage=readLocal("writing_usage_"+Store.owner.uid)[day];el("usage-status").textContent=usage?`오늘 성공 ${usage.calls}건 · 입력 ${usage.input} / 출력 ${usage.output} 토큰 · 검색 ${usage.search}회 (현재 기기)`:"오늘 기록 없음 (현재 기기)";
   });
   document.getElementById("btn-close-settings").addEventListener("click", () => {
     document.getElementById("settings-modal").classList.add("hidden");
@@ -1442,48 +1598,15 @@ function initApp() {
     if (e.target.id === "settings-modal") e.target.classList.add("hidden");
   });
 
-  document.getElementById("btn-save-firebase").addEventListener("click", () => {
-    const raw = document.getElementById("firebase-config-input").value.trim();
-    if (!raw) { showToast("Firebase 설정 JSON을 입력하세요.", "error"); return; }
-    Store.connectFirebase(raw);
-  });
-
-  document.getElementById("btn-export-data").addEventListener("click", () => {
-    const blob = new Blob([JSON.stringify(Store.posts, null, 2)], { type: "application/json" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `blog-pipeline-backup-${new Date().toISOString().slice(0,10)}.json`;
-    a.click();
-    URL.revokeObjectURL(url);
-  });
-
-  document.getElementById("btn-import-data").addEventListener("click", () => {
-    document.getElementById("import-file-input").click();
-  });
-  document.getElementById("import-file-input").addEventListener("change", (e) => {
-    const file = e.target.files[0];
-    if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      try {
-        const imported = JSON.parse(reader.result);
-        Store.posts = { ...Store.posts, ...imported };
-        Store.saveLocal();
-        renderBoard();
-        showToast("데이터를 가져왔습니다.", "success");
-      } catch (err) {
-        showToast("파일을 읽는 중 오류가 발생했습니다.", "error");
-      }
-    };
-    reader.readAsText(file);
-  });
-
-  // 기존 Firebase 설정이 있다면 입력창에 표시
-  const existingConfig = localStorage.getItem(Store.FIREBASE_CONFIG_KEY);
-  if (existingConfig) {
-    document.getElementById("firebase-config-input").value = existingConfig;
-  }
+  el("btn-export-data").onclick=()=>downloadFile(`writing-studio-backup-${nowISO().slice(0,10)}.json`,JSON.stringify(makeBackup(),null,2));
+  el("btn-import-data").onclick=()=>el("import-file-input").click();
+  el("import-file-input").onchange=async e=>{
+    const file=e.target.files[0];e.target.value="";if(!file)return;
+    try{const raw=JSON.parse(await file.text());const imported=parseBackup(raw);const recovered=raw.format?normalizeRecords(raw.recovery):{};const records={...imported};for(const record of Object.values(recovered)){const copy=makeRecoveryCopy(record);records[copy.id]=copy;}
+      if(!confirm(`${Object.keys(records).length}건을 가져올까요? 기존 자료와 충돌하는 경우 별도 복구본을 만듭니다.`))return;
+      const count=await Store.importRecords(records);renderBoard();showToast(`${count}건 저장 요청 · 동기화 상태를 확인하세요.`);
+    }catch(err){showToast(err.message,"error");}
+  };
 
   renderBoard();
 }

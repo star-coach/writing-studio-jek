@@ -11,7 +11,17 @@
 </head>
 <body>
 
-<div id="app">
+<section id="login-view" class="login-view">
+  <form id="login-form" class="login-card">
+    <div class="masthead-mark">記</div><h1>글감 데스크</h1>
+    <p class="hint">개인 지식·집필 작업실</p>
+    <label for="login-email">이메일</label><input id="login-email" class="field" type="email" required autocomplete="username" />
+    <label for="login-password">비밀번호</label><input id="login-password" class="field" type="password" required autocomplete="current-password" />
+    <button class="btn btn-primary" id="btn-login" type="submit">로그인</button>
+    <p id="login-status" role="status" class="hint"></p>
+  </form>
+</section>
+<div id="app" class="hidden">
 
   <!-- ===================== 헤더 ===================== -->
   <header class="masthead">
@@ -20,11 +30,13 @@
         <span class="masthead-mark">記</span>
         <div class="masthead-titles">
           <h1 class="masthead-title">글감 데스크</h1>
-          <p class="masthead-sub">주제 발굴부터 발행까지, 글 한 편의 모든 공정</p>
+          <p class="masthead-sub">기획 · 연구 · 집필 · 지식 자산</p>
         </div>
       </div>
       <div class="masthead-right">
         <button id="btn-new-post" class="btn btn-primary">+ 새 글 시작</button>
+        <button id="btn-knowledge" class="btn btn-ghost">지식 자산</button>
+        <button id="btn-logout" class="btn btn-ghost">로그아웃</button>
         <button id="btn-settings" class="btn btn-ghost" title="API 키 / 설정">설정</button>
       </div>
     </div>
@@ -34,6 +46,9 @@
   <main id="board-view" class="board-view">
     <div class="board-toolbar">
       <input id="search-box" type="text" placeholder="제목 또는 키워드로 글 찾기…" class="search-input" />
+      <select id="project-filter" class="field compact" aria-label="프로젝트"><option value="">모든 프로젝트</option></select>
+      <select id="type-filter" class="field compact" aria-label="글 유형"><option value="">모든 유형</option></select>
+      <label class="archive-toggle"><input id="archive-filter" type="checkbox" /> 보관함</label>
       <div class="board-stats" id="board-stats"></div>
     </div>
 
@@ -49,14 +64,34 @@
       <input id="post-title-input" class="post-title-input" placeholder="제목을 입력하세요" />
       <div class="post-actions">
         <select id="post-stage-select" class="stage-select"></select>
-        <button id="btn-delete-post" class="btn btn-danger-ghost">삭제</button>
+        <button id="btn-delete-post" class="btn btn-danger-ghost">보관</button>
       </div>
     </div>
 
+    <div class="post-metadata panel-card">
+      <label>프로젝트<input id="post-project" class="field" list="project-options" placeholder="예: HADA 성취력" /></label>
+      <datalist id="project-options"></datalist>
+      <label>유형<select id="post-type" class="field"></select></label>
+      <label>태그<input id="post-tags" class="field" placeholder="쉼표로 구분" /></label>
+      <label>독자<input id="post-audience" class="field" placeholder="예: 전문 코치" /></label>
+    </div>
     <nav class="stage-tabs" id="stage-tabs"></nav>
 
     <div class="stage-panels" id="stage-panels">
       <!-- 단계별 패널이 JS로 렌더링됩니다 -->
+    </div>
+  </main>
+
+  <main id="knowledge-view" class="board-view hidden">
+    <div class="knowledge-head"><div><h2>지식 자산</h2><p class="hint">경험, 이론, 참고문헌을 보존하고 글에서 다시 활용하세요.</p></div><div><button id="btn-knowledge-back" class="btn btn-secondary">보드로</button> <button id="btn-add-asset" class="btn btn-primary">+ 새 자산</button></div></div>
+    <label class="archive-toggle"><input id="asset-archive-filter" type="checkbox" /> 보관한 자산</label><input id="asset-search" class="search-input" placeholder="제목·내용·프로젝트로 검색" />
+    <div id="knowledge-list" class="knowledge-grid"></div>
+    <div id="asset-editor" class="panel-card hidden">
+      <h3>지식 자산 편집</h3><label>제목<input id="asset-title" class="field" required /></label>
+      <div class="asset-fields"><label>구분<select id="asset-type" class="field"></select></label><label>프로젝트<input id="asset-project" class="field" list="project-options" /></label></div>
+      <label>내용<textarea id="asset-content" class="field" rows="8"></textarea></label>
+      <label>출처·DOI·쪽수<input id="asset-source" class="field" /></label>
+      <div class="panel-tools"><button id="btn-save-asset" class="btn btn-primary">저장</button><button id="btn-cancel-asset" class="btn btn-secondary">취소</button></div>
     </div>
   </main>
 
@@ -75,12 +110,9 @@
           <label>데이터 저장 위치</label>
           <div class="settings-value" id="storage-mode-label">이 브라우저(로컬 저장소)</div>
         </div>
-        <div class="settings-row">
-          <label>Firebase 동기화 (선택)</label>
-          <textarea id="firebase-config-input" rows="5" placeholder='{"apiKey": "...", "databaseURL": "https://....firebaseio.com", ...}'></textarea>
-          <button id="btn-save-firebase" class="btn btn-secondary">Firebase 설정 저장 및 연결</button>
-          <p class="hint" id="firebase-status">연결되지 않음 — 로컬 저장소만 사용 중</p>
-        </div>
+        <div class="settings-row"><label>저장 및 동기화</label><p id="firebase-status" role="status" class="hint">연결 확인 중</p><button id="btn-retry-sync" class="btn btn-secondary">저장 재시도</button></div>
+        <div class="settings-row"><label>이 브라우저의 AI 사용량</label><p id="usage-status" class="hint"></p></div>
+        <div class="settings-row"><label>원고 복구</label><p id="recovery-status" class="hint"></p><button id="btn-recover-local" class="btn btn-secondary">이전 로컬 원고 복구</button></div>
         <div class="settings-row">
           <button id="btn-export-data" class="btn btn-secondary">전체 데이터 내보내기 (JSON)</button>
           <button id="btn-import-data" class="btn btn-secondary">데이터 가져오기</button>
@@ -96,6 +128,7 @@
 
 <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-database-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
 <script src="/app.js"></script>
 </body>
 </html>

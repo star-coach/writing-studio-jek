@@ -762,3 +762,11 @@ input.field:focus { border-color: var(--ink); background: #fff; }
   .panel-card { padding: 16px 16px; }
   .board { grid-auto-columns: 78vw; }
 }
+
+/* 개인 작업실 확장 */
+.login-view {min-height:100vh;display:grid;place-items:center;padding:24px;background:var(--paper)}
+.login-card {width:min(100%,420px);display:grid;gap:12px;background:#fff;border:1px solid var(--line);padding:40px;box-shadow:var(--shadow-card)}
+.login-card h1{font-family:var(--serif);color:var(--ink);margin:0}.login-card label{font-weight:600;font-size:13px}
+.board-toolbar{flex-wrap:wrap}.board-toolbar .compact{width:auto;min-width:150px;max-width:220px}.archive-toggle{white-space:nowrap;font-size:13px}.post-metadata{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin:0 0 16px}.post-metadata label,.asset-fields label,#asset-editor label{display:grid;gap:5px;font-weight:600;font-size:13px}
+.post-card-meta{display:flex;flex-wrap:wrap;gap:5px 10px}.knowledge-head{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:18px}.knowledge-head h2{font-family:var(--serif);margin:0;color:var(--ink)}.knowledge-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(280px,100%),1fr));gap:15px;margin:15px 0}.asset-card h3{margin:5px 0}.asset-card p{white-space:pre-wrap;overflow-wrap:anywhere;max-height:180px;overflow:auto}.asset-card small{color:var(--green-stamp);font-weight:600}.asset-fields{display:grid;grid-template-columns:1fr 1fr;gap:12px}.proposal-panel{background:#F3F7F8;border:1px solid var(--line);padding:16px;margin:14px 0}.proposal-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}.proposal-grid pre,.version-content{white-space:pre-wrap;overflow-wrap:anywhere;font-family:var(--sans);font-size:13px;max-height:360px;overflow:auto}.proposal-grid h4{margin:4px 0 8px}.verify-status.excluded{color:var(--grey)}
+@media(max-width:760px){.post-metadata{grid-template-columns:1fr 1fr}.proposal-grid,.asset-fields{grid-template-columns:1fr}.masthead-inner{align-items:flex-start}.masthead-right{flex-wrap:wrap;justify-content:flex-end;flex-shrink:1}.knowledge-head{flex-wrap:wrap}.board-toolbar .search-input{min-width:100%;max-width:none}}
