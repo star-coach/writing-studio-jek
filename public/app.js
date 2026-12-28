@@ -1,7 +1,7 @@
 // ============================================================
 // 글감 데스크 — 글쓰기 파이프라인 앱
 // 데이터: localStorage 기본 저장 + 선택적 Firebase Realtime DB 동기화
-// AI 호출: /api/claude (텍스트 생성), /api/search (웹 검색 포함 생성)
+// AI 작업은 명시적 ChatGPT 프롬프트 복사 및 결과 가져오기 방식. 별도 AI API 호출 없음.
 // ============================================================
 
 const STAGES = [
@@ -18,7 +18,7 @@ const STAGES = [
 
 const PROJECT_SEEDS = ["HADA 성취력", "꿈꿀 권리", "코칭심리학", "AI와 행정혁신", "정코치의 일상과 통찰"];
 const POST_TYPES = ["블로그", "칼럼", "학술·연구", "에세이", "도서 원고", "강의·교재", "코칭 프로그램"];
-const ASSET_TYPES = ["나의 이론", "나의 경험", "나의 통찰", "나의 문장", "연구 근거", "코칭 도구"];
+const ASSET_TYPES = ["참고자료", "나의 이론", "나의 경험", "나의 통찰", "나의 문장", "연구 근거", "코칭 도구"];
 const CLIENT_ID = uid();
 const STAGE_INDEX = Object.fromEntries(STAGES.map((s, i) => [s.id, i]));
 
@@ -33,7 +33,7 @@ function isEditingActiveElement() {
   const el = document.activeElement;
   if (!el) return false;
   const tag = el.tagName;
-  return tag === "TEXTAREA" || tag === "INPUT";
+  return tag === "TEXTAREA" || tag === "INPUT" || tag === "SELECT";
 }
 
 function nowISO() {
@@ -45,7 +45,7 @@ function emptyPost() {
     id: uid(),
     title: "",
     kind: "post", project: "", contentType: "블로그", tags: "", audience: "",
-    archivedAt: "", revision: 0, writer: "", editHistory: [], assetType: "나의 통찰", assetContent: "", assetSource: "",
+    series: "", episode: "", sources: [], writingNotes: "", bodyInitialized: false, archivedAt: "", revision: 0, writer: "", editHistory: [], assetType: "나의 통찰", assetContent: "", assetSource: "",
     stage: "idea",
     createdAt: nowISO(),
     updatedAt: nowISO(),
@@ -113,7 +113,7 @@ function normalizePost(raw) {
   const post = { ...base, ...raw };
   const arrayFields = [
     "ideaCandidates", "researchQueries", "verifyItems",
-    "draftHistory", "seoChecklist", "publishChecklist", "editHistory",
+    "draftHistory", "seoChecklist", "publishChecklist", "editHistory", "sources",
   ];
   arrayFields.forEach((key) => {
     if (!Array.isArray(post[key])) post[key] = [];
@@ -121,7 +121,7 @@ function normalizePost(raw) {
   });
   const stringFields = [
     "kind", "project", "contentType", "tags", "audience", "archivedAt", "writer", "assetType", "assetContent", "assetSource",
-    "title", "ideaSeed", "ideaChosen", "researchNotes", "knowhowNotes",
+    "series", "episode", "writingNotes", "title", "ideaSeed", "ideaChosen", "researchNotes", "knowhowNotes",
     "draftPrompt", "draftOutput", "editedContent", "editNotes",
     "seoTitle", "seoDescription", "seoKeywords", "publishPlatform",
     "publishUrl", "publishedAt", "notesAfter",
@@ -173,7 +173,7 @@ function normalizeRecords(raw) {
   return out;
 }
 function makeRecoveryCopy(post) {
-  return normalizePost({...post, id: uid(), title: "[복구본] " + (post.title || "제목 없음").replace(/^\[복구본\] /, ""), archivedAt: "", revision: 0, writer: "", createdAt: nowISO(), updatedAt: nowISO()});
+  return normalizePost({...post, id: uid(), title: "[복구본] " + (post.title || "제목 없음").replace(/^\[복구본\] /, ""), series: "", episode: "", sources: [], writingNotes: "", bodyInitialized: false, archivedAt: "", revision: 0, writer: "", createdAt: nowISO(), updatedAt: nowISO()});
 }
 const Store = {
   posts: {}, firebaseDb: null, firebaseEnabled: false, owner: null,
@@ -329,1286 +329,109 @@ function showToast(msg, type = "info") {
   setTimeout(() => el.remove(), 3800);
 }
 
-// ============================================================
-// API 호출 헬퍼
-// ============================================================
-async function authHeaders() {
-  if(!Store.owner) throw Error("로그인이 필요합니다.");
-  return {"Content-Type":"application/json", Authorization:"Bearer "+await Store.owner.getIdToken()};
+
+// v3 UI: legacy stages remain readable; four visible states are a view, not a forced migration.
+const DISPLAY_STATES = [
+  {id:"idea",label:"아이디어",glyph:"◇",desc:"모아 둔 글감"},
+  {id:"edit",label:"집필 중",glyph:"✎",desc:"조사 · 작성 · 수정"},
+  {id:"publish",label:"발행 준비",glyph:"○",desc:"완성된 원고"},
+  {id:"done",label:"발행 기록",glyph:"✓",desc:"세상에 내보낸 글"},
+];
+let currentPostId=null, boardFilter="all", boardSearchTerm="", activePanel="sources", editingAssetId=null, importTarget=null, previewing=false, demoMode=false;
+const $=id=>document.getElementById(id);
+const _debounceTimers={};
+function stateFor(stage){return stage==="idea"?"idea":stage==="publish"?"publish":stage==="done"?"done":"edit";}
+function stateLabel(stage){return DISPLAY_STATES.find(s=>s.id===stateFor(stage))?.label||"집필 중";}
+function contentOf(post){if(post.bodyInitialized)return post.editedContent || "";return post.editedContent || post.draftOutput || (post.stage==="idea" ? post.ideaSeed : "") || "";}
+function escapeHtml(str){return String(str??"").replace(/[&<>"']/g,ch=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[ch]));}
+function safeUrl(raw){try{const url=new URL(raw);return ["https:","http:"].includes(url.protocol)?url.href:"#";}catch{return "#";}}
+function formatDate(iso){if(!iso)return "";const d=new Date(iso);if(Number.isNaN(+d))return "";return new Intl.DateTimeFormat("ko-KR",{month:"short",day:"numeric",year:d.getFullYear()===new Date().getFullYear()?undefined:"numeric"}).format(d);}
+function optionsFor(options,selected){return options.map(v=>`<option value="${escapeHtml(v)}" ${v===selected?"selected":""}>${escapeHtml(v)}</option>`).join("");}
+function textSnippet(t,len=125){return String(t||"").replace(/[#*_`>]/g,"").replace(/\s+/g," ").trim().slice(0,len);}
+function matchesPost(p,term){const hay=[p.title,p.ideaSeed,p.ideaChosen,p.project,p.tags,p.contentType,p.series,p.episode,p.researchNotes,p.knowhowNotes,p.writingNotes,p.editedContent,p.draftOutput,JSON.stringify(p.sources),JSON.stringify(p.researchQueries),JSON.stringify(p.verifyItems)].join(" ").toLowerCase();return term.toLowerCase().trim().split(/\s+/).filter(Boolean).every(t=>hay.includes(t));}
+function sourceUrls(text){return [...new Set((String(text||"").match(/https?:\/\/[^\s<>"\[\]]+/g)||[]).map(s=>s.replace(/[),.;!?]+$/g,"")).filter(s=>safeUrl(s)!=="#"))];}
+function parseWriting(text,title=""){const body=String(text||"").trim();if(!body)return {title:"",body:""};const first=body.split(/\r?\n/).find(l=>l.trim())||"";return {title:title.trim()||first.replace(/^#{1,6}\s+/,"").replace(/^\*\*|\*\*$/g,"").trim().slice(0,140),body};}
+function visibleSources(post){const list=post.sources.map(s=>({...s,legacy:false}));const urls=new Set(list.map(s=>s.url).filter(Boolean));for(const q of post.researchQueries){for(const s of q.sources||[]){if(safeUrl(s.url)!=="#"&&!urls.has(s.url)){list.push({id:"legacy-"+list.length,title:s.title||s.url,url:s.url,note:"기존 리서치 출처",legacy:true});urls.add(s.url);}}}for(const url of sourceUrls(post.researchNotes+"\n"+contentOf(post))){if(!urls.has(url)){list.push({id:"legacy-"+list.length,title:url,url,note:"원고·메모에 포함된 링크",legacy:true});urls.add(url);}}return list;}
+function publishProblems(post){const issues=[];if(!contentOf(post).trim())issues.push("본문을 입력하세요.");return issues;}
+function moveState(post,target){if(!DISPLAY_STATES.some(s=>s.id===target))return false;if(stateFor(post.stage)===target)return true;if(target==="done"){const errors=publishProblems(post);if(errors.length){showToast(errors.join(" / "),"error");return false;}if(!confirm("실제 발행한 원고인가요? 발행 기록으로 이동합니다."))return false;post.publishedAt ||= nowISO();}else if(target==="publish"&&!contentOf(post).trim()){showToast("먼저 본문을 작성하세요.","error");return false;}post.stage=target;saveAndRefresh(post);showToast(stateLabel(target)+" 상태로 이동했습니다.");return true;}
+function saveAndRefresh(post){clearTimeout(_debounceTimers[post.id]);delete _debounceTimers[post.id];Store.upsertPost(post);renderBoard();}
+function saveAndRefreshDebounced(post,delay=400){clearTimeout(_debounceTimers[post.id]);Store.upsertPost(post,true);_debounceTimers[post.id]=setTimeout(()=>{delete _debounceTimers[post.id];Store.flush(post.id);},delay);}
+function saveRevision(post,reason){const body=contentOf(post);if(!body.trim())return false;if(post.editHistory.at(-1)?.text===body)return false;post.editHistory.push({id:uid(),text:body,reason,createdAt:nowISO()});return true;}
+function refreshProjectOptions(){const projects=[...new Set([...PROJECT_SEEDS,...Store.allPosts().map(p=>p.project).filter(Boolean)])].sort((a,b)=>a.localeCompare(b,"ko"));const f=$("project-filter"),value=f.value;f.innerHTML='<option value="">모든 프로젝트</option>'+optionsFor(projects,value);f.value=projects.includes(value)?value:"";$("project-options").innerHTML=optionsFor(projects);const nav=$("project-nav");nav.innerHTML="";projects.forEach(project=>{const button=document.createElement("button");button.className="side-link project-link"+(f.value===project?" active-project":"");button.textContent=project;button.onclick=()=>{f.value=project;boardFilter="all";showBoardView();};nav.appendChild(button);});}
+function renderBoard(){const board=$("board");if(!board)return;refreshProjectOptions();const all=Store.allPosts().filter(p=>p.kind!=="asset"),active=all.filter(p=>!p.archivedAt);const counts={all:active.length};DISPLAY_STATES.forEach(s=>counts[s.id]=active.filter(p=>stateFor(p.stage)===s.id).length);Object.entries(counts).forEach(([key,n])=>{if($("count-"+key))$("count-"+key).textContent=n;});
+  document.querySelectorAll("[data-filter]").forEach(b=>b.classList.toggle("active",b.dataset.filter===boardFilter));$("btn-knowledge").classList.toggle("active",!$("knowledge-view").classList.contains("hidden"));
+  const project=$("project-filter").value,type=$("type-filter").value,archived=boardFilter==="archive";const items=all.filter(p=>Boolean(p.archivedAt)===archived&&(boardFilter==="all"||archived||stateFor(p.stage)===boardFilter)&&(!project||p.project===project)&&(!type||p.contentType===type)&&matchesPost(p,boardSearchTerm));
+  if($("sort-filter").value==="title")items.sort((a,b)=>(a.title||"").localeCompare(b.title||"","ko"));if($("sort-filter").value==="series")items.sort((a,b)=>(a.series||"").localeCompare(b.series||"","ko")||Number(a.episode||0)-Number(b.episode||0));
+  const heading=archived?"보관함":project|| (boardFilter==="all"?"나의 원고":DISPLAY_STATES.find(s=>s.id===boardFilter)?.label||"나의 원고");$("board-heading").textContent=heading;$("board-stats").textContent=items.length+"건 · 발행 완료 "+items.filter(p=>p.stage==="done").length+"건";
+  $("status-summary").innerHTML=DISPLAY_STATES.map(s=>`<button class="summary-card state-${s.id} ${boardFilter===s.id?"selected":""}" data-summary="${s.id}"><span class="summary-icon">${s.glyph}</span><span><span class="summary-label">${s.label}</span><strong>${counts[s.id]}</strong></span></button>`).join("");$("status-summary").querySelectorAll("button").forEach(b=>b.onclick=()=>{boardFilter=boardFilter===b.dataset.summary?"all":b.dataset.summary;renderBoard();});
+  board.innerHTML="";if(!items.length){board.innerHTML='<div class="empty-state"><span>✎</span><h3>조건에 맞는 원고가 없습니다.</h3><p>새 글을 시작하거나 검색 조건을 변경하세요.</p></div>';return;}
+  for(const post of items){const card=document.createElement("button");card.className="document-row";const status=stateFor(post.stage);const body=contentOf(post);card.innerHTML=`<span class="doc-icon state-${status}">${DISPLAY_STATES.find(s=>s.id===status).glyph}</span><span class="document-copy"><span class="document-title">${escapeHtml(post.title||post.ideaChosen||"제목 없는 원고")}</span><span class="document-snippet">${escapeHtml(textSnippet(body||post.researchNotes||post.knowhowNotes||"아직 본문이 없습니다."))}</span><span class="document-meta">${escapeHtml(post.project||"미분류")} · ${escapeHtml(post.contentType)}${post.series?" · "+escapeHtml(post.series+(post.episode?" "+post.episode+"회":"")):""}${post.tags?" · "+escapeHtml(post.tags):""}</span></span><span class="document-end"><span class="status-pill state-${status}">${stateLabel(post.stage)}</span><span class="muted doc-date">${formatDate(post.updatedAt)}</span></span><span class="chevron">›</span>`;card.onclick=()=>openPost(post.id);board.append(card);}
 }
-function recordUsage(data, type) {
-  if (!Store.owner) return;
-  const key="writing_usage_"+Store.owner.uid; const date=new Date().toLocaleDateString("sv-SE");
-  const all=readLocal(key); const daily=all[date]||{calls:0,input:0,output:0,search:0};
-  daily.calls++; daily.input+=data.usage?.input_tokens||0; daily.output+=data.usage?.output_tokens||0; daily.search+=data.usage?.server_tool_use?.web_search_requests||0; all[date]=daily;
-  try{localStorage.setItem(key,JSON.stringify(all));}catch{};
-  const el=document.getElementById("usage-status");if(el)el.textContent=`오늘 성공 ${daily.calls}건 · 입력 ${daily.input} / 출력 ${daily.output} 토큰 · 검색 ${daily.search}회 (현재 기기)`;
+function closeMobileNav(){$("app").classList.remove("nav-open");}
+function showBoardView(){currentPostId=null;$("post-view").classList.add("hidden");$("knowledge-view").classList.add("hidden");$("board-view").classList.remove("hidden");$("app").classList.remove("focus-mode");$("breadcrumb").textContent="원고 / "+(boardFilter==="all"?"전체 원고":boardFilter==="archive"?"보관함":stateLabel(boardFilter));closeMobileNav();renderBoard();}
+function openPost(id){currentPostId=id;activePanel="sources";previewing=false;$("board-view").classList.add("hidden");$("knowledge-view").classList.add("hidden");$("post-view").classList.remove("hidden");$("app").classList.remove("focus-mode");$("post-view").classList.remove("context-collapsed");closeMobileNav();setPreview(false);$("btn-focus").textContent="집중 모드";$("btn-toggle-context").textContent="−";renderPostView();}
+function createNewPost(asIdea=false){const p=emptyPost();p.stage=asIdea?"idea":"edit";p.project=$("project-filter").value;p.contentType=$("type-filter").value||"칼럼";p.seoChecklist=defaultSeoChecklist();p.publishChecklist=defaultPublishChecklist();Store.upsertPost(p);openPost(p.id);$("post-title-input").focus();}
+function changeField(key,value,immediate=false){const p=Store.getPost(currentPostId);if(!p)return;p[key]=value;if(key==="editedContent")p.bodyInitialized=true;if(immediate)saveAndRefresh(p);else saveAndRefreshDebounced(p);return p;}
+function renderPostView(){const p=Store.getPost(currentPostId);if(!p){showBoardView();return;}$("breadcrumb").textContent="원고 / "+(p.title||"새 글");$("post-title-input").value=p.title||"";$("post-stage-select").innerHTML=DISPLAY_STATES.map(s=>`<option value="${s.id}">${s.label}</option>`).join("");$("post-stage-select").value=stateFor(p.stage);$("doc-metadata-summary").textContent=[p.project||"미분류",p.contentType,p.series].filter(Boolean).join(" · ");$("btn-delete-post").textContent=p.archivedAt?"보관 해제":"보관";$("edited-content").value=contentOf(p);$("version-count").textContent="버전 "+(p.editHistory.length+p.draftHistory.length)+"개";updateWordCount();if(previewing)renderMarkdown();renderContext(p);}
+function updateWordCount(){const text=$("edited-content").value;$("word-count").textContent=text.length.toLocaleString("ko-KR")+"자 · "+(text.trim()?text.trim().split(/\s+/).length:0).toLocaleString("ko-KR")+"단어";}
+function renderMarkdown(){const text=$("edited-content").value;const root=$("markdown-preview");root.replaceChildren();for(const line of text.split(/\r?\n/)){const match=line.match(/^(#{1,6})\s+(.*)$/);let tag="p",value=line;if(match){tag="h"+Math.min(match[1].length+1,4);value=match[2];}else if(/^>\s?/.test(line)){tag="blockquote";value=line.replace(/^>\s?/,"");}else if(/^[-*]\s+/.test(line)){value="• "+line.slice(2);}const el=document.createElement(tag);if(!value.trim()&&!match){el.className="preview-space";el.textContent=" ";}else{const parts=value.split(/(\*\*[^*]+\*\*)/g);parts.forEach(t=>{if(t.startsWith("**")&&t.endsWith("**")){const b=document.createElement("strong");b.textContent=t.slice(2,-2);el.append(b);}else el.append(document.createTextNode(t));});}root.append(el);}}
+function setPreview(enabled){previewing=enabled;$("edited-content").classList.toggle("hidden",enabled);$("markdown-preview").classList.toggle("hidden",!enabled);$("btn-preview").textContent=enabled?"편집으로":"미리보기";if(enabled)renderMarkdown();}
+function selectPanel(panel){activePanel=panel;const p=Store.getPost(currentPostId);if(p)renderContext(p);}
+function renderContext(p){const root=$("stage-panels");document.querySelectorAll("[data-panel]").forEach(b=>b.classList.toggle("active",b.dataset.panel===activePanel));if(activePanel==="sources")renderSources(root,p);else if(activePanel==="notes")renderNotes(root,p);else if(activePanel==="versions")renderVersions(root,p);else renderDetails(root,p);}
+function renderSources(root,p){const all=visibleSources(p);root.innerHTML=`<div class="panel-intro"><div><h3>연결된 자료 <span class="count">${all.length}</span></h3><p class="muted">기사, 논문, URL, 연구 메모를 원고에 연결하세요.</p></div></div>
+  <label class="search-wrap mini"><span>⌕</span><input id="source-search" placeholder="이 원고의 자료 검색" aria-label="연결된 자료 검색"></label>
+  <details class="entry-details"><summary>＋ 참고자료 추가</summary><label>자료 제목<input id="source-title" placeholder="논문·기사 제목"></label><label>URL 또는 DOI<input id="source-url" placeholder="https://… 또는 DOI"></label><div class="two-fields"><label>저자·기관<input id="source-author"></label><label>발표일<input id="source-date" type="date"></label></div><label>핵심 내용<textarea id="source-note" rows="3" placeholder="무엇을 참고할 것인가"></textarea></label><button id="btn-add-source" class="btn primary wide">자료 저장</button></details>
+  <details class="entry-details"><summary>＋ 보관 자료에서 연결</summary><select id="asset-link-select" aria-label="연결할 자료"><option value="">지식 자산 선택</option></select><button id="btn-link-asset" class="btn soft wide">이 원고에 연결</button></details><div id="source-list"></div>`;
+  const assets=Store.allPosts().filter(a=>a.kind==="asset"&&!a.archivedAt);root.querySelector("#asset-link-select").innerHTML='<option value="">지식 자산 선택</option>'+assets.map(a=>`<option value="${escapeHtml(a.id)}">${escapeHtml(a.title)} · ${escapeHtml(a.assetType)}</option>`).join("");
+  const draw=term=>{const list=root.querySelector("#source-list");list.replaceChildren();const shown=all.filter(s=>[s.title,s.url,s.note,s.author].join(" ").toLowerCase().includes(term.toLowerCase()));if(!shown.length){list.innerHTML='<p class="empty-mini">아직 등록한 자료가 없습니다.</p>';return;}
+    shown.forEach(s=>{const el=document.createElement("article");el.className="source-card";const href=safeUrl(s.url);el.innerHTML=`<div class="source-head"><span class="type-pill">${s.legacy?"기존 자료":s.verified?"확인됨":"미확인"}</span><button data-copy class="btn small ghost">복사</button></div><h4>${escapeHtml(s.title||s.url||"제목 없음")}</h4><p class="muted">${escapeHtml([s.author,formatDate(s.date)].filter(Boolean).join(" · "))}</p>${href!=="#"?`<a href="${escapeHtml(href)}" rel="noopener noreferrer" target="_blank">원문 열기 ↗</a>`:`<p class="muted">${escapeHtml(s.url||"")}</p>`}<p class="source-note">${escapeHtml(s.note||"")}</p><div class="row wrap">${s.legacy?'<button data-adopt class="btn small soft">정식 자료로 등록</button>':'<button data-check class="btn small soft">'+(s.verified?"확인 해제":"확인 표시")+'</button><button data-edit class="btn small ghost">수정</button><button data-unlink class="btn small ghost">연결 해제</button>'}<button data-asset class="btn small ghost">지식 자산 저장</button></div>`;
+    el.querySelector("[data-copy]").onclick=()=>copyText([s.title,s.author,s.date,s.url,s.note].filter(Boolean).join("\n"));el.querySelector("[data-adopt]")?.addEventListener("click",()=>saveSource({...s,id:uid(),legacy:undefined,verified:false}));el.querySelector("[data-check]")?.addEventListener("click",()=>saveSource({...s,verified:!s.verified}));el.querySelector("[data-edit]")?.addEventListener("click",()=>{const title=root.querySelector("#source-title");title.value=s.title||"";root.querySelector("#source-url").value=s.url||"";root.querySelector("#source-author").value=s.author||"";root.querySelector("#source-date").value=s.date||"";root.querySelector("#source-note").value=s.note||"";root.querySelector(".entry-details").open=true;root.querySelector("#btn-add-source").dataset.edit=s.id;root.querySelector("#btn-add-source").textContent="자료 수정 저장";title.focus();});el.querySelector("[data-unlink]")?.addEventListener("click",()=>{if(!confirm("이 원고의 자료 연결을 해제할까요?"))return;const now=Store.getPost(currentPostId);now.sources=now.sources.filter(v=>v.id!==s.id);saveAndRefresh(now);renderContext(now);});el.querySelector("[data-asset]").onclick=()=>{const asset=emptyPost();asset.kind="asset";asset.title=s.title||s.url||"참고자료";asset.project=p.project;asset.assetType="참고자료";asset.assetSource=s.url||"";asset.assetContent=[s.author,s.date,s.note].filter(Boolean).join("\n")||s.title||s.url;Store.upsertPost(asset);showToast("자료·지식 자산에 보관했습니다.");};list.append(el);});};
+  function saveSource(value){const now=Store.getPost(currentPostId);if(!now)return;const {legacy,...clean}=value;const idx=now.sources.findIndex(s=>s.id===clean.id);if(idx>=0)now.sources[idx]=clean;else now.sources.push(clean);saveAndRefresh(now);renderContext(now);}
+  root.querySelector("#source-search").oninput=e=>draw(e.target.value);root.querySelector("#btn-add-source").onclick=e=>{const title=root.querySelector("#source-title").value.trim(),url=root.querySelector("#source-url").value.trim(),note=root.querySelector("#source-note").value.trim();if(!title&&!url&&!note){showToast("제목, 출처 또는 메모를 입력하세요.","error");return;}const old=p.sources.find(s=>s.id===e.target.dataset.edit);saveSource({id:old?.id||uid(),title:title||url||"자료 메모",url,author:root.querySelector("#source-author").value.trim(),date:root.querySelector("#source-date").value,note,verified:old?.verified||false,assetId:old?.assetId||""});};
+  root.querySelector("#btn-link-asset").onclick=()=>{const asset=assets.find(a=>a.id===root.querySelector("#asset-link-select").value);if(!asset)return;if(p.sources.some(s=>s.assetId===asset.id)){showToast("이미 연결한 자료입니다.");return;}saveSource({id:uid(),title:asset.title,url:asset.assetSource,note:asset.assetContent,author:"",date:"",assetId:asset.id,verified:false});};draw("");
 }
-async function callClaude(messages, systemPrompt, maxTokens) {
-  const res = await fetch("/api/claude", {
-    method: "POST",
-    headers: await authHeaders(),
-    body: JSON.stringify({
-      messages,
-      system: systemPrompt,
-      max_tokens: maxTokens || 4096,
-    }),
-  });
-  const data = await res.json();
-  if (!res.ok) {
-    throw new Error(data.error || "AI 호출 실패");
-  }
-  recordUsage(data);
-  const textBlocks = (data.content || []).filter((c) => c.type === "text").map((c) => c.text);
-  return textBlocks.join("\n");
+function field(root,id,key,p,placeholder=""){const node=root.querySelector("#"+id);node.value=p[key]||"";node.oninput=e=>changeField(key,e.target.value);}
+function renderNotes(root,p){root.innerHTML=`<h3>집필 메모</h3><label>나의 생각·구상<textarea id="writing-notes" rows="7" placeholder="글의 핵심 주장, 떠오른 문장, 보강할 아이디어"></textarea></label><label>리서치 메모<textarea id="research-notes" rows="7" placeholder="자료를 읽고 정리한 내용"></textarea></label><label>경험·노하우<textarea id="knowhow-notes" rows="5" placeholder="나만의 경험과 관점"></textarea></label><details class="entry-details" ${p.ideaSeed||p.ideaChosen||p.verifyItems.length?"":"hidden"}><summary>기존 기획·검증 기록</summary><label>처음 글감<textarea id="idea-seed" rows="3"></textarea></label><label>확정 주제<textarea id="idea-chosen" rows="2"></textarea></label><div id="legacy-claims"></div></details><details class="entry-details"><summary>수정·발행 후 메모</summary><label>수정 메모<textarea id="edit-notes" rows="4"></textarea></label><label>발행 후 기록<textarea id="after-notes" rows="4"></textarea></label></details>`;
+  [["writing-notes","writingNotes"],["research-notes","researchNotes"],["knowhow-notes","knowhowNotes"],["idea-seed","ideaSeed"],["idea-chosen","ideaChosen"],["edit-notes","editNotes"],["after-notes","notesAfter"]].forEach(([id,key])=>field(root,id,key,p));const claims=root.querySelector("#legacy-claims");if(p.verifyItems.length){claims.innerHTML='<h4>사실 검증 기록</h4>'+p.verifyItems.map(i=>`<div class="legacy-claim"><b>${escapeHtml(i.status==="ok"?"확인됨":i.status==="excluded"?"제외":i.status==="fail"?"오류":"미확인")}</b><p>${escapeHtml(i.claim)}</p><small>${escapeHtml(i.note)}</small></div>`).join("");}}
+function renderVersions(root,p){const versions=[...p.editHistory.map(v=>({...v,text:v.text})),...p.draftHistory.map(v=>({...v,text:v.output,reason:v.reason||"기존 AI 초고"}))].sort((a,b)=>(b.createdAt||"").localeCompare(a.createdAt||""));root.innerHTML='<h3>원고 버전</h3><p class="muted">중요한 시점에 버전을 보존하고 언제든 이전 글로 돌아갈 수 있습니다.</p><div id="versions-list"></div>';const list=root.querySelector("#versions-list");if(!versions.length){list.innerHTML='<p class="empty-mini">보관한 버전이 없습니다. 상단의 버전 저장을 눌러 보세요.</p>';return;}versions.forEach(v=>{const el=document.createElement("article");el.className="source-card";el.innerHTML=`<div class="source-head"><strong>${escapeHtml(v.reason||"저장 버전")}</strong><small class="muted">${formatDate(v.createdAt)}</small></div><p>${escapeHtml(textSnippet(v.text,160))}</p><details><summary>전체 내용 보기</summary><pre>${escapeHtml(v.text)}</pre></details><div class="row"><button class="btn soft small" data-restore>이 버전으로 복원</button><button class="btn ghost small" data-copy>복사</button></div>`;el.querySelector("[data-copy]").onclick=()=>copyText(v.text||"");el.querySelector("[data-restore]").onclick=()=>{if(!confirm("현재 원고를 먼저 버전으로 보존하고 이 버전을 복원할까요?"))return;const now=Store.getPost(currentPostId);saveRevision(now,"복원 전 자동 보존");now.editedContent=v.text||"";now.bodyInitialized=true;saveAndRefresh(now);renderPostView();showToast("이전 버전을 복원했습니다.");};list.append(el);});}
+function renderDetails(root,p){root.innerHTML=`<h3>원고 정보</h3><label>프로젝트<input id="post-project" list="project-options" placeholder="프로젝트 선택 또는 추가"></label><label>글 유형<select id="post-type">${optionsFor(POST_TYPES,p.contentType)}</select></label><div class="two-fields"><label>연재명<input id="post-series" placeholder="예: 꿈꿀 권리"></label><label>회차<input id="post-episode" placeholder="7"></label></div><label>태그<input id="post-tags" placeholder="쉼표로 구분"></label><label>예상 독자<input id="post-audience" placeholder="예: 관리자, 전문 코치"></label><details class="entry-details" open><summary>발행 정보</summary><label>발행 매체<input id="publish-platform" placeholder="예: 정코치닷컴"></label><label>발행 URL<input id="publish-url" placeholder="https://…"></label><label>발행일<input id="published-at" type="date"></label></details><details class="entry-details"><summary>검색 노출 정보</summary><label>검색 제목<input id="seo-title"></label><label>메타 요약<textarea id="seo-description" rows="3"></textarea></label><label>키워드<input id="seo-keywords"></label></details><details class="entry-details"><summary>기존 발행·구조 점검표</summary><div id="legacy-checks"></div></details>`;
+  [["post-project","project"],["post-series","series"],["post-episode","episode"],["post-tags","tags"],["post-audience","audience"],["publish-platform","publishPlatform"],["publish-url","publishUrl"],["seo-title","seoTitle"],["seo-description","seoDescription"],["seo-keywords","seoKeywords"]].forEach(([id,key])=>field(root,id,key,p));root.querySelector("#post-type").onchange=e=>changeField("contentType",e.target.value,true);const date=root.querySelector("#published-at");date.value=(p.publishedAt||"").slice(0,10);date.onchange=e=>changeField("publishedAt",e.target.value,true);
+  const checks=root.querySelector("#legacy-checks");for(const key of ["seoChecklist","publishChecklist"]){p[key].forEach((i)=>{const label=document.createElement("label");label.className="check-label";const cb=document.createElement("input");cb.type="checkbox";cb.checked=!!i.checked;cb.onchange=()=>{const now=Store.getPost(currentPostId);const check=now[key].find(x=>x.id===i.id);if(check){check.checked=cb.checked;saveAndRefresh(now);}};label.append(cb,document.createTextNode(i.text));checks.append(label);});}
 }
-
-async function callSearch(query, instruction) {
-  const res = await fetch("/api/search", {
-    method: "POST",
-    headers: await authHeaders(),
-    body: JSON.stringify({ query, instruction }),
-  });
-  const data = await res.json();
-  if (!res.ok) {
-    throw new Error(data.error || "검색 호출 실패");
-  }
-  recordUsage(data);
-  const textBlocks = (data.content || []).filter((c) => c.type === "text").map((c) => c.text);
-  // 출처 추출 (web_search_tool_result 안의 citations 등에서)
-  const sources = [];
-  (data.content || []).forEach((block) => {
-    if (block.type === "web_search_tool_result" && Array.isArray(block.content)) {
-      block.content.forEach((item) => {
-        if (item.url) sources.push({ title: item.title || item.url, url: item.url });
-      });
-    }
-  });
-  return { text: textBlocks.join("\n"), sources };
+const TASK_TEXT={research:"최근의 신뢰할 수 있는 원문·연구를 검색하고, 출처 제목·기관·발표일·URL·핵심 사실·해석의 한계를 정리해 주세요.",idea:"아래의 글감 및 참고자료를 바탕으로 차별적인 주제 후보 3개를 추천하고, 가장 가치 있는 주제와 선정 이유를 제시해 주세요.",draft:"독자와 주제에 맞는 완성도 높은 Markdown 초고를 작성해 주세요. 핵심 주장, 구체적 사례 및 확인 가능한 참고자료를 포함하세요.",revise:"기존 원고의 필자 문체와 사실을 존중하며 논지, 문장, 구조를 다듬어 주세요. 수정한 전문과 변경 요약을 구분해 주세요.",verify:"원고의 사실·수치·인용·출처를 확인하고, 확인됨·오류·미확인을 구분해 제시해 주세요. 출처 링크와 수정 제안을 제시하세요."};
+function buildChatPrompt(p,task="draft",extra=""){const refs=visibleSources(p).map(s=>[s.title,s.author,s.date,s.url,s.note,s.verified?"확인됨":"확인 필요"].filter(Boolean).join(" | ")).join("\n");return [TASK_TEXT[task]||TASK_TEXT.draft,"[제목] "+(p.title||p.ideaChosen||"미정"),"[프로젝트/유형/독자] "+[p.project,p.contentType,p.audience].filter(Boolean).join(" / "),"[글감·메모]\n"+[p.ideaSeed,p.writingNotes,p.knowhowNotes,p.researchNotes].filter(Boolean).join("\n\n"),"[연결 자료]\n"+refs,"[기존 검증 기록 — 제외 및 오류 항목은 사용하지 마세요]\n"+p.verifyItems.filter(i=>task==="verify"||i.status==="ok").map(i=>String(i.status)+" | "+(i.claim||"")+" | "+(i.note||"")).join("\n"),"[원고]\n"+contentOf(p),extra.trim()?"[추가 요청]\n"+extra.trim():"","출처와 사실을 꾸며내지 마세요. 인과관계와 조사 범위를 명확히 하고, 확인할 수 없는 사항은 확인 필요로 표시하세요. 결과는 글감 데스크에 붙여넣기 쉬운 Markdown으로 제공해 주세요."].filter(Boolean).join("\n\n");}
+function buildDefaultDraftPrompt(p){return buildChatPrompt({...p,researchNotes:"",sources:[],researchQueries:[],writingNotes:p.verifyItems.filter(i=>i.status==="ok").map(i=>i.claim+" "+i.note).join("\n")},"draft");}
+async function copyText(text){try{await navigator.clipboard.writeText(text);showToast("복사했습니다.");}catch{const t=document.createElement("textarea");t.value=text;t.style.position="fixed";t.style.opacity="0";document.body.appendChild(t);t.select();const done=document.execCommand("copy");t.remove();showToast(done?"복사했습니다.":"복사 실패: 직접 선택해 복사하세요.",done?"info":"error");}}
+function openChat(){const p=Store.getPost(currentPostId);if(!p)return;$("chat-extra").value="";$("chat-task").value=contentOf(p).trim()?"revise":"draft";$("chat-modal").classList.remove("hidden");refreshChatPrompt();}
+function refreshChatPrompt(){const p=Store.getPost(currentPostId);if(p)$("chat-prompt").value=buildChatPrompt(p,$("chat-task").value,$("chat-extra").value);}
+function openImport(target=null){importTarget=target;$("import-title").value="";$("import-text").value="";$("writing-file").value="";$("import-mode-row").classList.toggle("hidden",!target);$("import-mode").value=target?"append":"new";$("import-modal").classList.remove("hidden");}
+function applyImport(){const data=parseWriting($("import-text").value,$("import-title").value);if(!data.body){showToast("가져올 본문을 입력하세요.","error");return;}const mode=$("import-mode").value;let p;if(importTarget&&mode!=="new"){p=Store.getPost(importTarget);if(!p)return;saveRevision(p,"가져오기 전 자동 보존");p.editedContent=mode==="replace"?data.body:[contentOf(p),data.body].filter(Boolean).join("\n\n");p.bodyInitialized=true;if(!p.title)p.title=data.title;if(p.stage==="idea")p.stage="edit";}else{p=emptyPost();p.stage="edit";p.title=data.title;p.editedContent=data.body;p.bodyInitialized=true;p.project=$("project-filter").value;p.contentType=$("type-filter").value||"칼럼";}saveAndRefresh(p);$("import-modal").classList.add("hidden");openPost(p.id);showToast("원고를 가져왔습니다.");}
+function showKnowledgeView(){currentPostId=null;$("board-view").classList.add("hidden");$("post-view").classList.add("hidden");$("knowledge-view").classList.remove("hidden");$("breadcrumb").textContent="자료·지식 자산";$("app").classList.remove("focus-mode");closeMobileNav();document.querySelectorAll("[data-filter]").forEach(b=>b.classList.remove("active"));$("btn-knowledge").classList.add("active");renderKnowledge();}
+function renderLinkedSources(term,type,archived){
+  const root=$("library-linked");root.replaceChildren();if(archived||type)return;
+  const entries=Store.allPosts().filter(p=>p.kind!=="asset"&&!p.archivedAt).flatMap(p=>visibleSources(p).map(s=>({p,s}))).filter(({p,s})=>[p.title,p.project,s.title,s.url,s.note,s.author].join(" ").toLowerCase().includes(term));
+  const h=document.createElement("h2");h.textContent="원고에 연결된 참고자료 · "+entries.length+"건";root.append(h);
+  if(!entries.length){const n=document.createElement("p");n.className="muted";n.textContent="조건에 맞는 참고자료가 없습니다.";root.append(n);return;}
+  const grid=document.createElement("div");grid.className="knowledge-grid";root.append(grid);
+  for(const {p,s} of entries){const el=document.createElement("article");el.className="panel-card asset-card";el.innerHTML=`<span class="type-pill">${s.legacy?"기존 자료":s.verified?"확인됨":"미확인"}</span><h3>${escapeHtml(s.title||s.url||"제목 없음")}</h3><p class="muted">${escapeHtml([s.author,formatDate(s.date)].filter(Boolean).join(" · "))}</p><p>${escapeHtml(textSnippet(s.note,220))}</p><p class="muted">연결 원고: ${escapeHtml(p.title||"제목 없는 원고")}</p><div class="row wrap"><button data-post class="btn soft small">원고 열기</button>${safeUrl(s.url)!=="#" ? `<a href="${escapeHtml(safeUrl(s.url))}" target="_blank" rel="noopener noreferrer">원문 열기 ↗</a>`:""}</div>`;el.querySelector("[data-post]").onclick=()=>openPost(p.id);grid.append(el);}
 }
-
-// ============================================================
-// 보드(칸반) 렌더링
-// ============================================================
-let currentPostId = null;
-let boardSearchTerm = "";
-function optionsFor(options, selected) {return options.map(v=>`<option value="${escapeHtml(v)}" ${v===selected?"selected":""}>${escapeHtml(v)}</option>`).join("");}
-function refreshProjectOptions() {
-  const projects=[...new Set([...PROJECT_SEEDS,...Store.allPosts().map(p=>p.project).filter(Boolean)])].sort();
-  const filter=document.getElementById("project-filter"), value=filter.value;
-  filter.innerHTML='<option value="">모든 프로젝트</option>'+optionsFor(projects,value); filter.value=projects.includes(value)?value:"";
-  document.getElementById("project-options").innerHTML=optionsFor(projects);
+function renderKnowledge(){const term=$("asset-search").value.trim().toLowerCase(),type=$("asset-type-filter").value,archived=$("asset-archive-filter").checked;const assets=Store.allPosts().filter(p=>p.kind==="asset"&&Boolean(p.archivedAt)===archived&&(!type||p.assetType===type)&&[p.title,p.project,p.assetContent,p.assetType,p.assetSource].join(" ").toLowerCase().includes(term));const list=$("knowledge-list");list.replaceChildren();renderLinkedSources(term,type,archived);if(!assets.length){list.innerHTML='<div class="empty-state"><span>▤</span><h3>보관된 자료가 없습니다.</h3><p>링크·논문·경험·연구자료를 등록해 활용하세요.</p></div>';return;}assets.forEach(a=>{const el=document.createElement("article");el.className="panel-card asset-card";el.innerHTML=`<span class="type-pill">${escapeHtml(a.assetType)} · ${escapeHtml(a.project||"미분류")}</span><h3>${escapeHtml(a.title||"제목 없음")}</h3><p>${escapeHtml(textSnippet(a.assetContent,250))}</p>${safeUrl(a.assetSource)!=="#"?`<a href="${escapeHtml(safeUrl(a.assetSource))}" target="_blank" rel="noopener noreferrer">원문 열기 ↗</a>`:`<small class="muted">${escapeHtml(a.assetSource)}</small>`}<div class="row wrap"><button class="btn soft small" data-edit>편집</button><button class="btn ghost small" data-copy>내용 복사</button><button class="btn ghost small" data-archive>${a.archivedAt?"보관 해제":"보관"}</button></div>`;el.querySelector("[data-edit]").onclick=()=>editAsset(a.id);el.querySelector("[data-copy]").onclick=()=>copyText([a.title,a.assetContent,a.assetSource].join("\n"));el.querySelector("[data-archive]").onclick=()=>{if(confirm("이 자료의 보관 상태를 변경할까요?")){Store.deletePost(a.id);renderKnowledge();}};list.append(el);});}
+function editAsset(id=null){const p=id?Store.getPost(id):emptyPost();editingAssetId=id;$("asset-title").value=p.title;$("asset-type").innerHTML=optionsFor(ASSET_TYPES,p.assetType);$("asset-project").value=p.project;$("asset-source").value=p.assetSource;$("asset-content").value=p.assetContent;$("asset-editor").classList.remove("hidden");$("asset-title").focus();}
+function saveAsset(){const p=editingAssetId?Store.getPost(editingAssetId):emptyPost();const title=$("asset-title").value.trim(),content=$("asset-content").value.trim(),source=$("asset-source").value.trim();if(!title||(!content&&!source)){showToast("제목과 자료 내용 또는 출처를 입력하세요.","error");return;}Object.assign(p,{kind:"asset",title,assetType:$("asset-type").value,project:$("asset-project").value.trim(),assetContent:content,assetSource:source});Store.upsertPost(p);$("asset-editor").classList.add("hidden");renderKnowledge();refreshProjectOptions();showToast("자료 저장을 요청했습니다.");}
+function startDemo(){demoMode=true;Store.owner={uid:"isolated-demo"};Store.firebaseEnabled=true;Store.posts={};Store.refreshStatus=()=>{$("save-status").textContent="체험용 · 임시 보관";$("storage-mode-label").textContent="예시 자료만 사용 (서버 미연결)";$("firebase-status").textContent="실제 원고에 접근하지 않습니다.";$("recovery-status").textContent="실제 복구 자료 없음";};Store.upsertPost=(raw)=>{Store.posts[raw.id]=normalizePost({...raw,updatedAt:nowISO()});Store.refreshStatus();renderBoard();};Store.flush=()=>{};Store.persistRecovery=()=>{};Store.recovery={};const samples=[["리더가 질문을 만드는 순간","리더십 노트","publish","# 질문하는 리더\n\n리더의 역할은 구성원이 문제를 발견하고 안전하게 시도할 수 있도록 돕는 것이다.\n\n## 첫 번째 질문\n어디에서 일이 막히고 있습니까?"],["작은 행동의 힘","성장 연구","edit","작은 행동이 쌓일 때, 우리는 자신에 대한 새로운 믿음을 만들어 간다.\n\n## 구상\n행동과 성취의 연결을 설명한다."],["일에서 자신감을 키우는 방법","심리학 노트","idea","자기효능감과 조직 내 혁신행동의 관계를 탐구한다."],["반복 업무를 줄이는 방법","업무 개선","done","현장의 불편을 새로운 업무 방식으로 전환하는 경험을 정리한다."]];samples.forEach(([title,project,stage,body])=>{const p=emptyPost();Object.assign(p,{title,project,stage,editedContent:stage==="idea"?"":body,ideaSeed:stage==="idea"?body:"",contentType:"칼럼",tags:"예시 자료"});if(stage==="publish"){p.sources=[{id:uid(),title:"팀의 심리적 안전감과 학습행동",url:"https://doi.org/10.2307/2666999",author:"Amy Edmondson",date:"1999-06-01",note:"팀에서 질문과 학습이 가능한 환경에 관한 연구. 실제 출처이며 데모 원고와 연결된 예시.",verified:true}];p.writingNotes="현장 사례를 먼저 제시하고, 세 가지 실천 질문으로 연결합니다.";}Store.posts[p.id]=p;});const a=emptyPost();Object.assign(a,{kind:"asset",title:"코칭 질문의 역할",assetType:"나의 통찰",assetContent:"답을 지시하기보다 문제를 스스로 발견하고 행동할 수 있도록 돕는 질문.",assetSource:"체험용 예시",project:"리더십 노트"});Store.posts[a.id]=a;$("demo-badge").classList.remove("hidden");$("login-view").classList.add("hidden");$("app").classList.remove("hidden");$("btn-logout").textContent="체험 종료";$("btn-logout").onclick=()=>{const url=new URL(location.href);url.searchParams.delete("demo");location.assign(url.href);};Store.refreshStatus();showBoardView();}
+function allowedDemo(){return new URLSearchParams(location.search).get("demo")==="1"&&(/^(localhost|127\.0\.0\.1)$/.test(location.hostname)||/^deploy-preview-\d+--writing-studio-jek\.netlify\.app$/.test(location.hostname));}
+function initApp(){
+  $("type-filter").innerHTML='<option value="">모든 유형</option>'+optionsFor(POST_TYPES);$("asset-type-filter").innerHTML='<option value="">모든 자료</option>'+optionsFor(ASSET_TYPES);
+  if(allowedDemo())startDemo();else try{firebase.initializeApp(DEFAULT_FIREBASE_CONFIG);const auth=firebase.auth();const loginStatus=$("login-status");auth.setPersistence(firebase.auth.Auth.Persistence.SESSION).then(()=>{auth.onAuthStateChanged(async user=>{if(!user){Store.clearSession();currentPostId=null;$("app").classList.add("hidden");$("board").replaceChildren();$("stage-panels").replaceChildren();$("knowledge-list").replaceChildren();$("library-linked").replaceChildren();$("asset-editor").classList.add("hidden");$("post-view").classList.add("hidden");$("edited-content").value="";$("post-title-input").value="";$("markdown-preview").replaceChildren();for(const id of ["settings-modal","import-modal","chat-modal"])$(id).classList.add("hidden");for(const id of ["import-text","import-title","chat-prompt","chat-extra","asset-content","asset-title","asset-source","asset-project","asset-search","search-box"])$(id).value="";$("login-view").classList.remove("hidden");return;}loginStatus.textContent="계정 및 저장소 확인 중…";try{await Store.login(user);$("login-password").value="";$("login-view").classList.add("hidden");$("app").classList.remove("hidden");showBoardView();}catch(e){loginStatus.textContent=e.message;await auth.signOut();}});$("login-form").onsubmit=async e=>{e.preventDefault();$("btn-login").disabled=true;try{await auth.signInWithEmailAndPassword($("login-email").value.trim(),$("login-password").value);}catch{$("login-status").textContent="로그인 실패: 이메일 또는 비밀번호를 확인하세요.";}finally{$("btn-login").disabled=false;}};}).catch(()=>{loginStatus.textContent="인증 세션 초기화 실패"});$("btn-logout").onclick=async()=>{if(Store.pending.size&&!confirm("서버 저장을 확인하지 못한 내용은 로컬 복구용으로 남습니다. 로그아웃할까요?"))return;Store.persistRecovery();await auth.signOut();};}catch{$("login-status").textContent="Firebase 연결을 확인하세요.";}
+  document.querySelectorAll("[data-filter]").forEach(b=>b.onclick=()=>{boardFilter=b.dataset.filter;$("project-filter").value="";showBoardView();});$("brand-home").onclick=e=>{e.preventDefault();boardFilter="all";$("project-filter").value="";showBoardView();};$("mobile-menu").onclick=()=>$("app").classList.toggle("nav-open");$("btn-new-post").onclick=()=>createNewPost();$("btn-new-idea").onclick=()=>createNewPost(true);$("btn-back").onclick=showBoardView;$("btn-knowledge").onclick=showKnowledgeView;for(const id of ["project-filter","type-filter","sort-filter"])$(id).onchange=renderBoard;$("search-box").oninput=e=>{boardSearchTerm=e.target.value;renderBoard();};$("asset-search").oninput=renderKnowledge;$("asset-type-filter").onchange=renderKnowledge;$("asset-archive-filter").onchange=renderKnowledge;$("btn-add-asset").onclick=()=>editAsset();$("btn-save-asset").onclick=saveAsset;$("btn-cancel-asset").onclick=()=>$("asset-editor").classList.add("hidden");
+  $("post-title-input").oninput=e=>changeField("title",e.target.value);$("edited-content").oninput=e=>{changeField("editedContent",e.target.value);updateWordCount();};$("post-stage-select").onchange=e=>{const p=Store.getPost(currentPostId);if(p){moveState(p,e.target.value);renderPostView();}};$("btn-delete-post").onclick=()=>{if(currentPostId&&confirm("원고의 보관 상태를 변경할까요? 복구할 수 있습니다.")){Store.deletePost(currentPostId);showBoardView();}};
+  $("btn-save-version").onclick=()=>{const p=Store.getPost(currentPostId);if(!p)return;if(saveRevision(p,"수동 저장")){saveAndRefresh(p);$("version-count").textContent="버전 "+(p.editHistory.length+p.draftHistory.length)+"개";if(activePanel==="versions")renderContext(p);showToast("현재 버전을 보존했습니다.");}else showToast("새롭게 보존할 본문 변경이 없습니다.");};
+  $("btn-focus").onclick=()=>{const active=$("app").classList.toggle("focus-mode");$("btn-focus").textContent=active?"집중 모드 종료":"집중 모드";};$("btn-toggle-context").onclick=()=>{const collapsed=$("post-view").classList.toggle("context-collapsed");$("btn-toggle-context").textContent=collapsed?"+":"−";};$("btn-preview").onclick=()=>setPreview(!previewing);$("btn-copy-body").onclick=()=>copyText($("edited-content").value);$("btn-export-markdown").onclick=()=>{const p=Store.getPost(currentPostId);if(p)downloadFile((p.title||"원고").replace(/[\\/:*?"<>|]/g,"_")+".md",contentOf(p),"text/markdown;charset=utf-8");};
+  document.querySelectorAll("[data-format]").forEach(b=>b.onclick=()=>{if(previewing)setPreview(false);const t=$("edited-content"),a=t.selectionStart,z=t.selectionEnd,val=t.value.slice(a,z);let value;if(b.dataset.format==="bold")value="**"+(val||"강조할 내용")+"**";else if(b.dataset.format==="h2")value="\n## "+(val||"소제목")+"\n";else if(b.dataset.format==="quote")value="\n> "+(val||"인용문")+"\n";else value="\n- "+(val||"목록")+"\n";t.setRangeText(value,a,z,"end");t.dispatchEvent(new Event("input",{bubbles:true}));t.focus();});document.querySelectorAll("[data-panel]").forEach(b=>b.onclick=()=>selectPanel(b.dataset.panel));
+  $("btn-open-chat").onclick=openChat;$("btn-close-chat").onclick=()=>$("chat-modal").classList.add("hidden");$("chat-task").onchange=refreshChatPrompt;$("chat-extra").oninput=refreshChatPrompt;$("btn-copy-prompt").onclick=()=>copyText($("chat-prompt").value);
+  $("btn-import-writing").onclick=()=>openImport(null);$("btn-paste-current").onclick=()=>openImport(currentPostId);$("btn-close-import").onclick=()=>$("import-modal").classList.add("hidden");$("btn-apply-import").onclick=applyImport;$("writing-file").onchange=async e=>{const file=e.target.files[0];if(file){$("import-text").value=await file.text();if(!$("import-title").value)$("import-title").value=file.name.replace(/\.(md|txt)$/i,"");}};
+  $("btn-settings").onclick=()=>{$("settings-modal").classList.remove("hidden");Store.refreshStatus();};$("btn-close-settings").onclick=()=>$("settings-modal").classList.add("hidden");$("btn-retry-sync").onclick=()=>Store.retry();$("btn-export-data").onclick=()=>downloadFile("writing-studio-backup-"+nowISO().slice(0,10)+".json",JSON.stringify(makeBackup(),null,2));$("btn-import-data").onclick=()=>$("import-file-input").click();$("import-file-input").onchange=async e=>{const file=e.target.files[0];e.target.value="";if(!file)return;try{const raw=JSON.parse(await file.text());const imported=parseBackup(raw);const records={...imported};for(const p of Object.values(raw.format?normalizeRecords(raw.recovery):{})){const c=makeRecoveryCopy(p);records[c.id]=c;}if(confirm(Object.keys(records).length+"건을 가져올까요? 기존 자료와 충돌하면 별도 복구본을 만듭니다.")){const count=await Store.importRecords(records);renderBoard();showToast(count+"건 저장 요청");}}catch(err){showToast(err.message,"error");}};
+  $("btn-recover-local").onclick=async()=>{if(!Object.keys(Store.recovery).length){showToast("복구할 원고가 없습니다.");return;}if(confirm("복구 자료를 기존 자료와 별도로 보존할까요?")){const records={...Store.recovery};const count=await Store.importRecords(records);Store.recovery={};localStorage.setItem(Store.localKey()+":legacy-reviewed","1");Store.persistRecovery();Store.refreshStatus();renderBoard();showToast(count+"건 복구 저장 요청");}};
+  for(const id of ["settings-modal","import-modal","chat-modal"])$(id).onclick=e=>{if(e.target.id===id)$(id).classList.add("hidden");};window.addEventListener("online",()=>Store.retry());window.addEventListener("beforeunload",e=>{if(Store.pending.size){Store.persistRecovery();e.preventDefault();e.returnValue="";}});if(!demoMode)renderBoard();
 }
-let editingAssetId=null;
-function showKnowledgeView() {
-  currentPostId=null; document.getElementById("board-view").classList.add("hidden");document.getElementById("post-view").classList.add("hidden");document.getElementById("knowledge-view").classList.remove("hidden");renderKnowledge();
-}
-function renderKnowledge() {
-  const term=document.getElementById("asset-search").value.trim().toLowerCase();
-  const archived=document.getElementById("asset-archive-filter").checked;
-  const assets=Store.allPosts().filter(p=>p.kind==='asset'&&Boolean(p.archivedAt)===archived && [p.title,p.project,p.assetContent,p.assetType,p.assetSource].join(" ").toLowerCase().includes(term));
-  const list=document.getElementById("knowledge-list"); list.innerHTML="";
-  for(const asset of assets) {
-    const el=document.createElement("article");el.className="panel-card asset-card";
-    el.innerHTML=`<small>${escapeHtml(asset.assetType)} · ${escapeHtml(asset.project||"미분류")}</small><h3>${escapeHtml(asset.title||"제목 없음")}</h3><p>${escapeHtml(asset.assetContent)}</p><div class="hint">${escapeHtml(asset.assetSource)}</div><div class="panel-tools"><button class="btn btn-secondary btn-small asset-edit">편집</button><button class="btn btn-danger-ghost btn-small asset-archive">${asset.archivedAt?"보관 해제":"보관"}</button></div>`;
-    el.querySelector('.asset-edit').onclick=()=>editAsset(asset.id);
-    el.querySelector('.asset-archive').onclick=()=>{if(confirm(asset.archivedAt?"자산을 보관 해제할까요?":"자산을 보관하시겠습니까? 백업에는 남습니다.")){Store.deletePost(asset.id);renderKnowledge();}};
-    list.appendChild(el);
-  }
-  if(!assets.length)list.textContent="아직 등록된 지식 자산이 없습니다.";
-}
-function editAsset(id=null) {
-  const asset=id?Store.getPost(id):emptyPost(); editingAssetId=id;
-  document.getElementById("asset-title").value=asset.title;
-  document.getElementById("asset-type").innerHTML=optionsFor(ASSET_TYPES,asset.assetType);
-  document.getElementById("asset-project").value=asset.project;
-  document.getElementById("asset-content").value=asset.assetContent;
-  document.getElementById("asset-source").value=asset.assetSource;
-  document.getElementById("asset-editor").classList.remove("hidden");document.getElementById("asset-title").focus();
-}
-function saveAsset() {
-  const title=document.getElementById("asset-title").value.trim(), content=document.getElementById("asset-content").value.trim();
-  if(!title||!content){showToast("제목과 내용을 입력하세요.","error");return;}
-  const asset=editingAssetId?Store.getPost(editingAssetId):emptyPost();
-  if(!asset)return;
-  Store.upsertPost({...asset,kind:"asset",title,assetType:document.getElementById("asset-type").value,project:document.getElementById("asset-project").value.trim(),assetContent:content,assetSource:document.getElementById("asset-source").value.trim()});
-  document.getElementById("asset-editor").classList.add("hidden");renderKnowledge();refreshProjectOptions();showToast("지식 자산 저장을 요청했습니다.");
-}
-function openAssetForPost(post) {
-  const assets=Store.allPosts().filter(p=>p.kind==='asset'&&!p.archivedAt);
-  if(!assets.length){showToast("먼저 지식 자산을 등록하세요.");return;}
-  return assets;
-}
-
-function renderBoard() {
-  const board = document.getElementById("board");
-  board.innerHTML = "";
-  refreshProjectOptions();
-  const project=document.getElementById("project-filter").value, type=document.getElementById("type-filter").value, archived=document.getElementById("archive-filter").checked;
-  const allPosts = Store.allPosts().filter((p) => {
-    if (p.kind === "asset" || Boolean(p.archivedAt)!==archived || (project && p.project!==project) || (type && p.contentType!==type)) return false;
-    if (!boardSearchTerm) return true;
-    const term = boardSearchTerm.toLowerCase();
-    return (
-      (p.title || "").toLowerCase().includes(term) ||
-      (p.ideaChosen || "").toLowerCase().includes(term) ||
-      [p.ideaSeed,p.project,p.tags,p.contentType,p.knowhowNotes].join(" ").toLowerCase().includes(term)
-    );
-  });
-
-  STAGES.forEach((stage) => {
-    const col = document.createElement("div");
-    col.className = "board-column";
-    col.style.setProperty("--col-accent", stage.accent);
-
-    const postsInStage = allPosts.filter((p) => p.stage === stage.id);
-
-    col.innerHTML = `
-      <div class="board-column-head">
-        <span class="board-column-title">${stage.label}</span>
-        <span class="board-column-count">${postsInStage.length}</span>
-      </div>
-      <div class="board-column-body" id="col-body-${stage.id}"></div>
-    `;
-    board.appendChild(col);
-
-    const body = col.querySelector(".board-column-body");
-    if (postsInStage.length === 0) {
-      const hint = document.createElement("div");
-      hint.className = "empty-column-hint";
-      hint.textContent = "비어 있음";
-      body.appendChild(hint);
-    } else {
-      postsInStage.forEach((post) => {
-        const card = document.createElement("div");
-        card.className = "post-card";
-        card.style.setProperty("--col-accent", stage.accent);
-        const titleText = post.title || post.ideaChosen || "(제목 없음)";
-        const isUntitled = !post.title;
-        card.innerHTML = `
-          <div class="post-card-title ${isUntitled ? "untitled" : ""}">${escapeHtml(titleText)}</div>
-          <div class="post-card-meta">
-            <span>${escapeHtml(post.project || "미분류")} · ${escapeHtml(post.contentType)}</span><span>${formatDate(post.updatedAt)}</span>
-          </div>
-        `;
-        card.addEventListener("click", () => openPost(post.id));
-        body.appendChild(card);
-      });
-    }
-  });
-
-  document.getElementById("board-stats").textContent =
-    `전체 ${allPosts.length}건 · 발행완료 ${allPosts.filter((p) => p.stage === "done").length}건`;
-}
-
-function escapeHtml(str) {
-  return String(str??"").replace(/[&<>"']/g,ch=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[ch]));
-}
-function safeUrl(raw) {try{const url=new URL(raw);return ["https:","http:"].includes(url.protocol)?url.href:"#";}catch{return "#";}}
-
-function formatDate(iso) {
-  if (!iso) return "";
-  const d = new Date(iso);
-  return `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
-}
-
-// ============================================================
-// 화면 전환
-// ============================================================
-function showBoardView() {
-  document.getElementById("board-view").classList.remove("hidden");
-  document.getElementById("post-view").classList.add("hidden");
-  document.getElementById("knowledge-view").classList.add("hidden");
-  currentPostId = null;
-  renderBoard();
-}
-
-function openPost(id) {
-  currentPostId = id; activeStageTab=Store.getPost(id)?.stage||"idea";
-  document.getElementById("knowledge-view").classList.add("hidden");
-  document.getElementById("board-view").classList.add("hidden");
-  document.getElementById("post-view").classList.remove("hidden");
-  renderPostView();
-}
-
-function createNewPost() {
-  const post = emptyPost();
-  post.project=document.getElementById("project-filter").value;
-  post.contentType=document.getElementById("type-filter").value||"블로그";
-  post.seoChecklist = defaultSeoChecklist();
-  post.publishChecklist = defaultPublishChecklist();
-  Store.upsertPost(post);
-  openPost(post.id);
-}
-
-// ============================================================
-// 글 상세(워크스페이스) 뷰
-// ============================================================
-let activeStageTab = "idea";
-
-function renderPostView() {
-  const post = Store.getPost(currentPostId);
-  if (!post) { showBoardView(); return; }
-
-  document.getElementById("post-title-input").value = post.title || "";
-  document.getElementById("post-project").value=post.project;
-  document.getElementById("post-type").innerHTML=optionsFor(POST_TYPES,post.contentType);
-  document.getElementById("post-tags").value=post.tags;
-  document.getElementById("post-audience").value=post.audience;
-  document.getElementById("btn-delete-post").textContent=post.archivedAt?"보관 해제":"보관";
-
-  const stageSelect = document.getElementById("post-stage-select");
-  stageSelect.innerHTML = STAGES.map((s) => `<option value="${s.id}">${s.label}</option>`).join("");
-  stageSelect.value = post.stage;
-
-  if (!STAGES.find((s) => s.id === activeStageTab)) activeStageTab = post.stage;
-  renderStageTabs(post);
-  renderStagePanels(post);
-}
-
-function renderStageTabs(post) {
-  const tabsEl = document.getElementById("stage-tabs");
-  const currentIdx = STAGE_INDEX[post.stage];
-  tabsEl.innerHTML = STAGES.map((s, i) => {
-    const isDone = i < currentIdx;
-    const isActive = s.id === activeStageTab;
-    return `
-      <button class="stage-tab ${isActive ? "active" : ""} ${isDone ? "done" : ""}" data-stage="${s.id}">
-        <span class="num">${isDone ? "✓" : i + 1}</span>
-        <span>${s.short}</span>
-      </button>
-    `;
-  }).join("");
-
-  tabsEl.querySelectorAll(".stage-tab").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      activeStageTab = btn.dataset.stage;
-      renderStageTabs(post);
-      renderStagePanels(post);
-    });
-  });
-}
-
-function renderStagePanels(post) {
-  const panelsEl = document.getElementById("stage-panels");
-  panelsEl.innerHTML = STAGES.map((s) => `<div class="stage-panel ${s.id === activeStageTab ? "active" : ""}" id="panel-${s.id}"></div>`).join("");
-
-  const renderers = {
-    idea: renderIdeaPanel,
-    research: renderResearchPanel,
-    verify: renderVerifyPanel,
-    knowhow: renderKnowhowPanel,
-    draft: renderDraftPanel,
-    edit: renderEditPanel,
-    seo: renderSeoPanel,
-    publish: renderPublishPanel,
-    done: renderDonePanel,
-  };
-
-  const container=document.getElementById(`panel-${activeStageTab}`);
-  if (renderers[activeStageTab]) renderers[activeStageTab](container,post);
-}
-
-function saveAndRefresh(post, skipFullRerender) {
-  clearTimeout(_debounceTimers[post.id]);delete _debounceTimers[post.id];
-  Store.upsertPost(post);
-  if (!skipFullRerender) renderBoard();
-}
-
-// 텍스트 입력(input/textarea)처럼 타이핑마다 발생하는 변경은 매 키 입력마다
-// Firebase에 쓰지 않고 일정 시간(디바운스) 후 한 번만 저장한다.
-// 불필요한 네트워크 쓰기를 줄이고, 자신이 쓴 데이터의 echo가 타이핑 도중
-// 돌아와 입력을 끊는 문제를 추가로 줄여준다.
-const _debounceTimers = {};
-function saveAndRefreshDebounced(post, delay = 500) {
-  const key = post.id;
-  if (_debounceTimers[key]) clearTimeout(_debounceTimers[key]);
-  Store.upsertPost(post,true);
-  _debounceTimers[key] = setTimeout(() => {delete _debounceTimers[key];Store.flush(key);}, delay);
-}
-
-function publishProblems(post) {
-  const issues=[];
-  if(!post.editedContent.trim()) issues.push("최종 본문이 비어 있습니다.");
-  if(post.researchQueries.length&&!post.verifyItems.length) issues.push("리서치가 있는 원고에는 검증 항목을 등록하세요.");
-  if(post.verifyItems.some(i=>!["ok","excluded"].includes(i.status)||!String(i.note||"").trim())) issues.push("사실 검증: 모든 항목을 근거와 함께 확인하거나 본문에서 제외하세요.");
-  if(!post.publishChecklist.length||post.publishChecklist.some(i=>!i.checked)) issues.push("발행 점검표를 완료하세요.");
-  if(!post.publishPlatform.trim()||!/^https?:\/\//i.test(post.publishUrl.trim())) issues.push("발행 플랫폼과 실제 발행 URL을 입력하세요.");
-  return issues;
-}
-function advanceStage(post, nextStageId) {
-  if(nextStageId==='done') { const problems=publishProblems(post);if(problems.length){showToast(problems.join(" / "),"error");return false;} post.publishedAt ||= nowISO(); }
-  post.stage = nextStageId;
-  saveAndRefresh(post);
-  activeStageTab = nextStageId;
-  renderPostView();
-  showToast(`'${STAGES.find(s=>s.id===nextStageId).label}' 단계로 이동했습니다.`, "success");return true;
-}
-
-function nextStageId(currentId) {
-  const idx = STAGE_INDEX[currentId];
-  return STAGES[Math.min(idx + 1, STAGES.length - 1)].id;
-}
-
-// ============================================================
-// 1단계: 주제 발굴
-// ============================================================
-function renderIdeaPanel(container, post) {
-  container.innerHTML = `
-    <div class="panel-card">
-      <div class="panel-head">
-        <div>
-          <h3 class="panel-title">막연한 관심사를 던져보세요</h3>
-          <p class="panel-desc">전문 분야, 최근 겪은 일, 자주 받는 질문 등 키워드나 한두 문장이면 충분합니다.</p>
-        </div>
-      </div>
-      <div class="field-group">
-        <textarea id="idea-seed" class="field" placeholder="예: 개별주택가격 이의신청 절차가 민원인들에게 헷갈리는 부분이 많다">${escapeHtml(post.ideaSeed)}</textarea>
-      </div>
-      <div class="panel-tools">
-        <button id="btn-suggest-ideas" class="btn btn-primary">AI에게 주제 추천받기</button>
-      </div>
-      <div id="idea-ai-output" class="ai-output hidden" style="margin-top:14px;"></div>
-    </div>
-
-    <div class="panel-card">
-      <div class="panel-head">
-        <div>
-          <h3 class="panel-title">주제 후보</h3>
-          <p class="panel-desc">마음에 드는 후보를 선택하면 최종 주제로 확정됩니다.</p>
-        </div>
-      </div>
-      <div class="idea-list" id="idea-candidates-list"></div>
-    </div>
-
-    <div class="panel-card">
-      <div class="panel-head">
-        <div>
-          <h3 class="panel-title">확정된 주제</h3>
-        </div>
-      </div>
-      <input id="idea-chosen" class="field" placeholder="후보에서 선택하거나 직접 입력하세요" value="${escapeHtml(post.ideaChosen)}" />
-      <div class="panel-tools" style="margin-top:14px;">
-        <button id="btn-idea-next" class="btn btn-primary" ${!post.ideaChosen ? "disabled" : ""}>주제 확정 → 검색·리서치로 이동</button>
-      </div>
-    </div>
-  `;
-
-  container.querySelector("#idea-seed").addEventListener("input", (e) => {
-    post.ideaSeed = e.target.value;
-    saveAndRefreshDebounced(post);
-  });
-
-  container.querySelector("#idea-chosen").addEventListener("input", (e) => {
-    post.ideaChosen = e.target.value;
-    if (!post.title) post.title = e.target.value;
-    saveAndRefreshDebounced(post);
-    container.querySelector("#btn-idea-next").disabled = !post.ideaChosen;
-  });
-
-  container.querySelector("#btn-suggest-ideas").addEventListener("click", async () => {
-    if (!post.ideaSeed.trim()) {
-      showToast("관심사나 키워드를 먼저 입력해주세요.", "error");
-      return;
-    }
-    const outputEl = container.querySelector("#idea-ai-output");
-    outputEl.classList.remove("hidden");
-    outputEl.classList.add("loading");
-    outputEl.textContent = "주제를 구상하는 중…";
-    const btn = container.querySelector("#btn-suggest-ideas");
-    btn.disabled = true;
-    try {
-      const system = `너는 블로그 콘텐츠 기획 전문가다. 사용자는 한국의 공공기관 실무자이자 코칭 전문가로, 주택가격평가/세무행정/코칭심리학 등 전문 분야를 갖고 있다. 사용자가 던진 관심사를 바탕으로, 검색 수요가 있으면서도 경쟁이 적은 블로그 주제 5개를 추천하라. 각 주제는 "제목 후보"와 "이 주제가 좋은 이유(1줄)"를 함께 제시하라. 반드시 아래 JSON 배열 형식으로만 응답하라. 다른 설명, 코드블록 표시 없이 순수 JSON만 출력하라.
-형식: [{"title": "제목 후보", "reason": "이 주제가 좋은 이유"}, ...]`;
-      const userMsg = `관심사/키워드: ${post.ideaSeed}`;
-      const raw = await callClaude([{ role: "user", content: userMsg }], system, 1500);
-      let parsed;
-      try {
-        const cleaned = raw.replace(/```json|```/g, "").trim();
-        parsed = JSON.parse(cleaned);
-      } catch (e) {
-        outputEl.classList.remove("loading");
-        outputEl.textContent = raw;
-        showToast("AI 응답을 목록으로 변환하지 못해 원문으로 표시했습니다.", "error");
-        return;
-      }
-      post.ideaCandidates = parsed.map((p) => ({ id: uid(), text: p.title, score: p.reason, note: "" }));
-      outputEl.classList.add("hidden");
-      saveAndRefresh(post, true);
-      renderIdeaPanel(container, post);
-      showToast("주제 후보 " + parsed.length + "개를 받았습니다.", "success");
-    } catch (e) {
-      outputEl.classList.remove("loading");
-      outputEl.textContent = "오류: " + e.message;
-      showToast("주제 추천 중 오류가 발생했습니다: " + e.message, "error");
-    } finally {
-      btn.disabled = false;
-    }
-  });
-
-  const listEl = container.querySelector("#idea-candidates-list");
-  if (post.ideaCandidates.length === 0) {
-    listEl.innerHTML = `<div class="empty-column-hint">아직 추천받은 주제가 없습니다.</div>`;
-  } else {
-    listEl.innerHTML = post.ideaCandidates.map((c) => `
-      <div class="idea-item ${post.ideaChosen === c.text ? "picked" : ""}" data-id="${escapeHtml(c.id)}">
-        <div class="idea-item-text">
-          <div>${escapeHtml(c.text)}</div>
-          <div class="hint">${escapeHtml(c.score || "")}</div>
-        </div>
-        <button class="btn btn-small btn-secondary pick-idea-btn" data-text="${escapeHtml(c.text)}">이 주제로</button>
-      </div>
-    `).join("");
-    listEl.querySelectorAll(".pick-idea-btn").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        post.ideaChosen = btn.dataset.text;
-        if (!post.title) post.title = post.ideaChosen;
-        saveAndRefresh(post, true);
-        renderIdeaPanel(container, post);
-      });
-    });
-  }
-
-  container.querySelector("#btn-idea-next").addEventListener("click", () => {
-    advanceStage(post, "research");
-  });
-}
-
-// ============================================================
-// 2단계: 검색·리서치
-// ============================================================
-function renderResearchPanel(container, post) {
-  container.innerHTML = `
-    <div class="panel-card">
-      <div class="panel-head">
-        <div>
-          <h3 class="panel-title">주제: ${escapeHtml(post.ideaChosen || "(미확정)")}</h3>
-          <p class="panel-desc">검색하고 싶은 질문이나 키워드를 입력하면 AI가 웹을 검색해 출처와 함께 정리해줍니다.</p>
-        </div>
-      </div>
-      <div class="field-group" style="display:flex; gap:8px;">
-        <input id="research-query-input" class="field" placeholder="예: 개별주택가격 이의신청 처리 기한 법적 근거" />
-        <button id="btn-run-research" class="btn btn-primary" style="flex-shrink:0;">검색 실행</button>
-      </div>
-      <div id="research-ai-output" class="ai-output hidden"></div>
-    </div>
-
-    <div class="panel-card">
-      <div class="panel-head"><h3 class="panel-title">리서치 기록</h3></div>
-      <div id="research-history-list"></div>
-    </div>
-
-    <div class="panel-card">
-      <div class="panel-head"><h3 class="panel-title">직접 정리한 메모</h3></div>
-      <textarea id="research-notes" class="field" placeholder="검색 결과 중 중요한 부분, 추가로 확인해야 할 점 등을 직접 정리하세요">${escapeHtml(post.researchNotes)}</textarea>
-      <div class="panel-tools" style="margin-top:14px;">
-        <button id="btn-research-next" class="btn btn-primary">리서치 완료 → 사실 검증으로 이동</button>
-      </div>
-    </div>
-  `;
-
-  container.querySelector("#research-notes").addEventListener("input", (e) => {
-    post.researchNotes = e.target.value;
-    saveAndRefreshDebounced(post);
-  });
-
-  container.querySelector("#btn-run-research").addEventListener("click", async () => {
-    const queryInput = container.querySelector("#research-query-input");
-    const query = queryInput.value.trim();
-    if (!query) { showToast("검색할 질문이나 키워드를 입력하세요.", "error"); return; }
-    const outputEl = container.querySelector("#research-ai-output");
-    outputEl.classList.remove("hidden");
-    outputEl.classList.add("loading");
-    outputEl.textContent = "웹을 검색하는 중…";
-    const btn = container.querySelector("#btn-run-research");
-    btn.disabled = true;
-    try {
-      const instruction = `다음 질문에 대해 웹에서 최신 정보를 검색하고, 한국어로 핵심 사실을 정리해줘. 출처가 불분명한 내용은 추측하지 말고, 검색으로 확인된 사실만 정리해줘. 질문: ${query}`;
-      const result = await callSearch(query, instruction);
-      outputEl.classList.remove("loading");
-      outputEl.textContent = result.text;
-      const entry = {
-        id: uid(),
-        query,
-        result: result.text,
-        sources: result.sources || [],
-        createdAt: nowISO(),
-      };
-      post.researchQueries.push(entry);
-      saveAndRefresh(post, true);
-      renderResearchPanel(container, post);
-      queryInput.value = "";
-      showToast("검색 결과를 기록했습니다.", "success");
-    } catch (e) {
-      outputEl.classList.remove("loading");
-      outputEl.textContent = "오류: " + e.message;
-      showToast("검색 중 오류: " + e.message, "error");
-    } finally {
-      btn.disabled = false;
-    }
-  });
-
-  const historyEl = container.querySelector("#research-history-list");
-  if (post.researchQueries.length === 0) {
-    historyEl.innerHTML = `<div class="empty-column-hint">아직 검색 기록이 없습니다.</div>`;
-  } else {
-    historyEl.innerHTML = post.researchQueries.slice().reverse().map((entry) => `
-      <div class="source-card">
-        <div style="font-weight:700; font-size:13px; margin-bottom:6px;">${escapeHtml(entry.query)}</div>
-        <div class="source-card-note" style="white-space:pre-wrap;">${escapeHtml(entry.result)}</div>
-        ${(entry.sources || []).length > 0 ? `
-          <div style="margin-top:8px; display:flex; flex-direction:column; gap:4px;">
-            ${entry.sources.map((s) => `<a href="${escapeHtml(safeUrl(s.url))}" target="_blank" rel="noopener noreferrer" style="font-size:11.5px;">↗ ${escapeHtml(s.title)}</a>`).join("")}
-          </div>
-        ` : ""}
-        <div class="hint" style="margin-top:6px;">${formatDate(entry.createdAt)}</div>
-        <button class="btn btn-small btn-danger-ghost remove-research-btn" data-id="${escapeHtml(entry.id)}" style="margin-top:8px;">기록 삭제</button>
-      </div>
-    `).join("");
-    historyEl.querySelectorAll(".remove-research-btn").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        post.researchQueries = post.researchQueries.filter((q) => q.id !== btn.dataset.id);
-        saveAndRefresh(post, true);
-        renderResearchPanel(container, post);
-      });
-    });
-  }
-
-  container.querySelector("#btn-research-next").addEventListener("click", () => {
-    advanceStage(post, "verify");
-  });
-}
-
-// ============================================================
-// 3단계: 사실 검증
-// ============================================================
-function renderVerifyPanel(container, post) {
-  container.innerHTML = `
-    <div class="panel-card">
-      <div class="panel-head">
-        <div>
-          <h3 class="panel-title">검증할 핵심 주장 정리</h3>
-          <p class="panel-desc">리서치에서 나온 핵심 사실/수치/법령을 항목으로 등록하고, 직접 재확인한 뒤 결과를 표시하세요.</p>
-        </div>
-        <div class="panel-tools">
-          <button id="btn-ai-extract-claims" class="btn btn-secondary btn-small">AI로 주장 목록 추출</button>
-        </div>
-      </div>
-      <div style="display:flex; gap:8px; margin-bottom:14px;">
-        <input id="verify-new-claim" class="field" placeholder="검증할 주장을 입력 (예: 이의신청 기한은 결정고지일로부터 30일이다)" />
-        <button id="btn-add-claim" class="btn btn-primary" style="flex-shrink:0;">추가</button>
-      </div>
-      <div id="verify-list"></div>
-    </div>
-
-    <div class="panel-card">
-      <div class="panel-head"><h3 class="panel-title">검증 진행 현황</h3></div>
-      <div id="verify-progress" class="hint"></div>
-      <div class="panel-tools" style="margin-top:14px;">
-        <button id="btn-verify-next" class="btn btn-primary">검증 완료 → 나의 노하우 입력으로 이동</button>
-      </div>
-    </div>
-  `;
-
-  function renderList() {
-    const listEl = container.querySelector("#verify-list");
-    if (post.verifyItems.length === 0) {
-      listEl.innerHTML = `<div class="empty-column-hint">검증할 항목을 추가하세요.</div>`;
-      return;
-    }
-    listEl.innerHTML = post.verifyItems.map((item) => `
-      <div class="verify-row">
-        <div>
-          <div style="font-size:13.5px; margin-bottom:6px;">${escapeHtml(item.claim)}</div>
-          <input class="field verify-note-input" data-id="${escapeHtml(item.id)}" placeholder="확인 메모 (출처, 근거 등)" value="${escapeHtml(item.note || "")}" style="font-size:12px; padding:6px 10px;" />
-        </div>
-        <div style="display:flex; flex-direction:column; gap:5px;">
-          <select class="verify-status ${escapeHtml(item.status)}" data-id="${escapeHtml(item.id)}">
-            <option value="unchecked" ${item.status === "unchecked" ? "selected" : ""}>미확인</option>
-            <option value="ok" ${item.status === "ok" ? "selected" : ""}>✓ 확인됨</option>
-            <option value="fail" ${item.status === "fail" ? "selected" : ""}>✗ 오류발견</option>
-            <option value="excluded" ${item.status === "excluded" ? "selected" : ""}>본문에서 제외</option>
-          </select>
-          <button class="btn btn-small btn-danger-ghost remove-claim-btn" data-id="${escapeHtml(item.id)}">삭제</button>
-        </div>
-      </div>
-    `).join("");
-
-    listEl.querySelectorAll(".verify-status").forEach((sel) => {
-      sel.addEventListener("change", (e) => {
-        const item = post.verifyItems.find((i) => i.id === sel.dataset.id);
-        item.status = e.target.value;
-        sel.className = "verify-status " + item.status;
-        saveAndRefresh(post, true);
-        updateProgress();
-      });
-    });
-    listEl.querySelectorAll(".verify-note-input").forEach((inp) => {
-      inp.addEventListener("input", (e) => {
-        const item = post.verifyItems.find((i) => i.id === inp.dataset.id);
-        item.note = e.target.value;
-        saveAndRefreshDebounced(post);
-      });
-    });
-    listEl.querySelectorAll(".remove-claim-btn").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        post.verifyItems = post.verifyItems.filter((i) => i.id !== btn.dataset.id);
-        saveAndRefresh(post, true);
-        renderList();
-        updateProgress();
-      });
-    });
-  }
-
-  function updateProgress() {
-    const total = post.verifyItems.length;
-    const ok = post.verifyItems.filter((i) => i.status === "ok").length;
-    const fail = post.verifyItems.filter((i) => i.status === "fail").length;
-    const excluded=post.verifyItems.filter(i=>i.status==="excluded").length;
-    container.querySelector("#verify-progress").textContent =
-      total === 0 ? "검증 항목이 없습니다." : `전체 ${total}건 중 확인됨 ${ok}건, 오류발견 ${fail}건, 제외 ${excluded}건, 미확인 ${total - ok - fail - excluded}건`;
-  }
-
-  container.querySelector("#btn-add-claim").addEventListener("click", () => {
-    const input = container.querySelector("#verify-new-claim");
-    const text = input.value.trim();
-    if (!text) return;
-    post.verifyItems.push({ id: uid(), claim: text, status: "unchecked", note: "" });
-    saveAndRefresh(post, true);
-    input.value = "";
-    renderList();
-    updateProgress();
-  });
-
-  container.querySelector("#btn-ai-extract-claims").addEventListener("click", async () => {
-    const combinedResearch = post.researchQueries.map((q) => `[${q.query}]\n${q.result}`).join("\n\n");
-    if (!combinedResearch.trim() && !post.researchNotes.trim()) {
-      showToast("먼저 검색·리서치 단계에서 자료를 모아주세요.", "error");
-      return;
-    }
-    const btn = container.querySelector("#btn-ai-extract-claims");
-    btn.disabled = true;
-    btn.textContent = "추출 중…";
-    try {
-      const system = `너는 팩트체커다. 주어진 리서치 자료에서 독자에게 영향을 줄 수 있는 핵심 사실, 수치, 법령, 절차를 담은 "검증이 필요한 주장" 목록을 뽑아라. 각 주장은 한 문장으로 간결하게 써라. 반드시 JSON 배열로만 응답하라: ["주장1", "주장2", ...]`;
-      const userMsg = `리서치 자료:\n${combinedResearch}\n\n메모:\n${post.researchNotes}`;
-      const raw = await callClaude([{ role: "user", content: userMsg }], system, 1200);
-      const cleaned = raw.replace(/```json|```/g, "").trim();
-      const claims = JSON.parse(cleaned);
-      claims.forEach((c) => post.verifyItems.push({ id: uid(), claim: c, status: "unchecked", note: "" }));
-      saveAndRefresh(post, true);
-      renderList();
-      updateProgress();
-      showToast(claims.length + "개의 검증 항목을 추출했습니다.", "success");
-    } catch (e) {
-      showToast("추출 중 오류: " + e.message, "error");
-    } finally {
-      btn.disabled = false;
-      btn.textContent = "AI로 주장 목록 추출";
-    }
-  });
-
-  container.querySelector("#btn-verify-next").addEventListener("click", () => {
-    advanceStage(post, "knowhow");
-  });
-
-  renderList();
-  updateProgress();
-}
-
-// ============================================================
-// 4단계: 나의 노하우
-// ============================================================
-function renderKnowhowPanel(container, post) {
-  container.innerHTML = `
-    <div class="panel-card">
-      <div class="panel-head">
-        <div>
-          <h3 class="panel-title">이 글만의 차별점</h3>
-          <p class="panel-desc">AI가 절대 쓸 수 없는 부분입니다. 실제로 처리한 사례, 현장에서 자주 받는 질문, 본인만의 의견이나 노하우를 적어주세요. 이 내용이 풍부할수록 "AI가 쓴 글"이 아니라 "전문가가 AI로 효율을 높인 글"이 됩니다.</p>
-        </div>
-      </div>
-      <textarea id="knowhow-notes" class="field" style="min-height:220px;" placeholder="예: 실제로 이의신청을 처리하면서 민원인들이 가장 많이 오해하는 부분은...">${escapeHtml(post.knowhowNotes)}</textarea>
-      <div class="hint" id="knowhow-charcount"></div>
-    <div class="panel-tools"><select id="knowhow-asset" class="field" aria-label="지식 자산"><option value="">지식 자산 선택</option>${Store.allPosts().filter(p=>p.kind==='asset'&&!p.archivedAt).map(p=>`<option value="${escapeHtml(p.id)}">${escapeHtml(p.assetType+' · '+p.title)}</option>`).join("")}</select><button class="btn btn-secondary" id="btn-insert-asset">본문에 가져오기</button><button id="btn-knowhow-save-asset" class="btn btn-secondary">이 메모를 자산으로 저장</button></div>
-      <div class="panel-tools" style="margin-top:14px;">
-        <button id="btn-knowhow-next" class="btn btn-primary">노하우 정리 완료 → AI 초고 작성으로 이동</button>
-      </div>
-    </div>
-  `;
-
-  const textarea = container.querySelector("#knowhow-notes");
-  function updateCount() {
-    container.querySelector("#knowhow-charcount").textContent = `${textarea.value.length}자 입력됨`;
-  }
-  updateCount();
-  textarea.addEventListener("input", (e) => {
-    post.knowhowNotes = e.target.value;
-    saveAndRefreshDebounced(post);
-    updateCount();
-  });
-
-  container.querySelector("#btn-insert-asset").addEventListener("click",()=>{
-    const asset=Store.getPost(container.querySelector("#knowhow-asset").value);if(!asset||asset.kind!=="asset")return;
-    post.knowhowNotes += (post.knowhowNotes?"\n\n":"") + `[${asset.assetType}: ${asset.title}]\n${asset.assetContent}${asset.assetSource?"\n출처: "+asset.assetSource:""}`;
-    textarea.value=post.knowhowNotes;saveAndRefresh(post,true);updateCount();
-  });
-  container.querySelector("#btn-knowhow-save-asset").addEventListener("click",()=>{
-    if(!post.knowhowNotes.trim()){showToast("메모를 먼저 입력하세요.","error");return;}
-    const title=prompt("지식 자산 제목",post.title||"나의 노하우");if(!title?.trim())return;
-    Store.upsertPost({...emptyPost(),kind:"asset",title:title.trim(),project:post.project,assetType:"나의 경험",assetContent:post.knowhowNotes,assetSource:"출처 원고: "+(post.title||post.id)});showToast("지식 자산 저장을 요청했습니다.");
-  });
-  container.querySelector("#btn-knowhow-next").addEventListener("click", () => {
-    if (post.knowhowNotes.trim().length < 30) {
-      showToast("노하우/경험 내용이 너무 짧습니다. 조금 더 보강하는 것을 권장합니다.", "error");
-    }
-    advanceStage(post, "draft");
-  });
-}
-
-// ============================================================
-// 5단계: AI 초고
-// ============================================================
-function buildDefaultDraftPrompt(post) {
-  const research = post.verifyItems.filter(i=>i.status==="ok"&&i.note).map(i=>i.note).join("\n");
-  const verified = post.verifyItems.filter((i) => i.status === "ok" && i.note).map((i) => `- ${i.claim} (${i.note || "확인됨"})`).join("\n");
-  const style={"블로그":"검색 의도에 맞는 명확한 소제목과 실용적 설명", "칼럼":"흐름 있는 논지와 필자 고유 관점, 근거 및 독자에게 남길 핵심 문장", "학술·연구":"객관적 학술 문체, 확인된 문헌·인용 및 근거의 한계 명시", "에세이":"경험과 성찰 중심의 자연스러운 서사", "도서 원고":"앞뒤 장과 이어지는 구성과 핵심 메시지", "강의·교재":"학습목표, 개념, 사례, 실습 및 정리", "코칭 프로그램":"대상, 목표, 회기별 활동, 코칭 질문 및 평가"}[post.contentType]||"독자와 목적에 적합한 구성";
-  return `다음 정보를 바탕으로 ${post.contentType} 초고를 작성해줘.
-[프로젝트] ${post.project||"미분류"}
-[독자] ${post.audience||"일반 독자"}
-[글의 구성] ${style}
-
-[주제]
-${post.ideaChosen}
-
-[검증된 사실/자료]
-${verified || "(없음)"}
-
-[확인된 근거의 출처 메모]
-${research || "(없음)"}
-
-[글쓴이의 실제 경험/노하우 — 반드시 본문에 자연스럽게 녹여서 포함할 것]
-${post.knowhowNotes}
-
-[작성 지침]
-- 글의 유형과 독자에게 맞는 구조와 문체로 작성
-- 글쓴이의 실제 경험/노하우 부분은 일반론이 아니라 구체적인 사례처럼 자연스럽게 통합
-- 확인된 사실만 쓰고, 존재하지 않는 논문·사례·통계·인용을 생성하지 말 것. 검증되지 않은 사실은 [확인 필요] 표시; 제외된 주장은 쓰지 말 것.
-- 표나 체크리스트를 활용해 정보를 구조화
-- 별도 분량 지시가 없으면 1500~2500자 내외
-- 마크다운 형식으로 작성 (h2는 ##, h3는 ###)`;
-}
-
-function renderDraftPanel(container, post) {
-  if (!post.draftPrompt) {
-    post.draftPrompt = buildDefaultDraftPrompt(post);
-  }
-  container.innerHTML = `
-    <div class="panel-card">
-      <div class="panel-head">
-        <div>
-          <h3 class="panel-title">AI에게 보낼 프롬프트</h3>
-          <p class="panel-desc">앞 단계의 내용을 모아 자동으로 채웠습니다. 자유롭게 수정한 뒤 초고를 생성하세요.</p>
-        </div>
-        <div class="panel-tools">
-          <button id="btn-reset-prompt" class="btn btn-secondary btn-small">자동 채움으로 초기화</button>
-        </div>
-      </div>
-      <textarea id="draft-prompt" class="field" style="min-height:260px; font-family:var(--mono); font-size:12.5px;">${escapeHtml(post.draftPrompt)}</textarea>
-      <div class="panel-tools" style="margin-top:14px;">
-        <button id="btn-generate-draft" class="btn btn-primary">초고 생성</button>
-      </div>
-    </div>
-
-    <div class="panel-card">
-      <div class="panel-head">
-        <h3 class="panel-title">생성된 초고</h3>
-      </div>
-      <div id="draft-output" class="ai-output ${post.draftOutput ? "" : "hidden"}">${escapeHtml(post.draftOutput)}</div>
-      <div class="meta-bar" id="draft-meta"></div>
-    </div>
-
-    ${post.draftHistory.length > 0 ? `
-    <div class="panel-card">
-      <div class="panel-head"><h3 class="panel-title">이전 생성 기록 (${post.draftHistory.length}개)</h3></div>
-      <div id="draft-history-list"></div>
-    </div>
-    ` : ""}
-
-    <div class="panel-card">
-      <div class="panel-tools">
-        <button id="btn-draft-next" class="btn btn-primary" ${!post.draftOutput ? "disabled" : ""}>이 초고로 수정·보강 단계로 이동</button>
-      </div>
-    </div>
-  `;
-
-  container.querySelector("#draft-prompt").addEventListener("input", (e) => {
-    post.draftPrompt = e.target.value;
-    saveAndRefreshDebounced(post);
-  });
-
-  container.querySelector("#btn-reset-prompt").addEventListener("click", () => {
-    post.draftPrompt = buildDefaultDraftPrompt(post);
-    saveAndRefresh(post, true);
-    renderDraftPanel(container, post);
-  });
-
-  function updateDraftMeta() {
-    const metaEl = container.querySelector("#draft-meta");
-    if (metaEl && post.draftOutput) {
-      metaEl.textContent = `글자수: ${post.draftOutput.length}자 · 생성 기록 ${post.draftHistory.length}건`;
-    }
-  }
-  updateDraftMeta();
-
-  container.querySelector("#btn-generate-draft").addEventListener("click", async () => {
-    const outputEl = container.querySelector("#draft-output");
-    outputEl.classList.remove("hidden");
-    outputEl.classList.add("loading");
-    outputEl.textContent = "초고를 작성하는 중… (보통 10~30초 걸립니다)";
-    const btn = container.querySelector("#btn-generate-draft");
-    btn.disabled = true;
-    try {
-      const system = "너는 한국어 블로그 콘텐츠 전문 작가다. 사실에 근거하여 정확하고, 독자에게 실질적으로 도움이 되는 글을 쓴다. 과장하거나 확인되지 않은 정보를 단정적으로 쓰지 않는다.";
-      const output = await callClaude([{ role: "user", content: post.draftPrompt }], system, 4096);
-      outputEl.classList.remove("loading");
-      outputEl.textContent = output;
-      if (post.draftOutput) {
-        post.draftHistory.push({ id: uid(), output: post.draftOutput, createdAt: nowISO() });
-      }
-      post.draftOutput = output;
-      if (!post.editedContent) post.editedContent = output;
-      saveAndRefresh(post, true);
-      renderDraftPanel(container, post);
-      showToast("초고가 생성되었습니다.", "success");
-    } catch (e) {
-      outputEl.classList.remove("loading");
-      outputEl.textContent = "오류: " + e.message;
-      showToast("초고 생성 중 오류: " + e.message, "error");
-    } finally {
-      btn.disabled = false;
-    }
-  });
-
-  const historyListEl = container.querySelector("#draft-history-list");
-  if (historyListEl) {
-    historyListEl.innerHTML = post.draftHistory.slice().reverse().map((h) => `
-      <div class="source-card">
-        <div class="hint">${formatDate(h.createdAt)}</div>
-        <div class="source-card-note" style="white-space:pre-wrap; max-height:120px; overflow-y:auto;">${escapeHtml(h.output.slice(0, 300))}${h.output.length > 300 ? "…" : ""}</div>
-        <button class="btn btn-small btn-secondary restore-draft-btn" data-id="${escapeHtml(h.id)}" style="margin-top:8px;">이 버전으로 복원</button>
-      </div>
-    `).join("");
-    historyListEl.querySelectorAll(".restore-draft-btn").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const hist = post.draftHistory.find((h) => h.id === btn.dataset.id);
-        post.draftHistory.push({ id: uid(), output: post.draftOutput, createdAt: nowISO() });
-        post.draftOutput = hist.output;
-        saveAndRefresh(post, true);
-        renderDraftPanel(container, post);
-        showToast("이전 버전으로 복원했습니다.", "success");
-      });
-    });
-  }
-
-  container.querySelector("#btn-draft-next").addEventListener("click", () => {
-    if(post.editedContent && post.editedContent!==post.draftOutput) {
-      if(confirm("기존 편집본을 보존하고 선택한 초고를 편집 화면에 반영할까요? 취소하면 기존 편집본을 계속 사용합니다.")){saveRevision(post,"초고 교체 전");post.editedContent=post.draftOutput;}
-    } else if(!post.editedContent) post.editedContent=post.draftOutput;
-    advanceStage(post, "edit");
-  });
-}
-
-// ============================================================
-// 6단계: 수정·보강
-// ============================================================
-function saveRevision(post, reason) {
-  if(!post.editedContent.trim()) return;
-  post.editHistory.push({id:uid(),text:post.editedContent,reason,createdAt:nowISO()});
-}
-function renderEditPanel(container, post) {
-  if (!post.editedContent && post.draftOutput) post.editedContent = post.draftOutput;
-  container.innerHTML = `
-    <div class="panel-card">
-      <div class="panel-head">
-        <div>
-          <h3 class="panel-title">본문 직접 수정</h3>
-          <p class="panel-desc">AI 초고를 자유롭게 고치세요. 문장을 다듬고, 어색한 부분을 손보고, 빠진 정보를 채워주세요.</p>
-        </div>
-        <div class="panel-tools">
-          <button id="btn-save-version" class="btn btn-secondary btn-small">편집본 보존</button><button id="btn-ai-improve" class="btn btn-secondary btn-small">AI에게 다듬어달라고 요청</button>
-        </div>
-      </div>
-      <textarea id="edited-content" class="field" style="min-height:420px; font-size:13.5px; line-height:1.8;">${escapeHtml(post.editedContent)}</textarea>
-      <div class="meta-bar"><span id="edit-charcount"></span></div>
-      <div id="edit-proposal" class="hidden proposal-panel"></div>
-      <details><summary>편집 이력 (${post.editHistory.length}건)</summary><div id="edit-versions"></div></details>
-    </div>
-
-    <div class="panel-card">
-      <div class="panel-head"><h3 class="panel-title">수정 메모</h3></div>
-      <textarea id="edit-notes" class="field" placeholder="이번 수정에서 보강한 점, 다음에 더 손볼 부분 등">${escapeHtml(post.editNotes)}</textarea>
-      <div class="panel-tools" style="margin-top:14px;">
-        <button id="btn-edit-next" class="btn btn-primary">수정 완료 → SEO·구조 점검으로 이동</button>
-      </div>
-    </div>
-  `;
-
-  const textarea = container.querySelector("#edited-content");
-  function updateCount() {
-    container.querySelector("#edit-charcount").textContent = `${textarea.value.length}자`;
-  }
-  updateCount();
-  textarea.addEventListener("input", (e) => {
-    post.editedContent = e.target.value;
-    saveAndRefreshDebounced(post);
-    updateCount();
-  });
-
-  container.querySelector("#edit-notes").addEventListener("input", (e) => {
-    post.editNotes = e.target.value;
-    saveAndRefreshDebounced(post);
-  });
-
-  const versions=container.querySelector("#edit-versions");
-  for(const v of [...post.editHistory].reverse()){
-    const item=document.createElement("div");item.className="source-card";
-    item.innerHTML=`<div class="hint">${escapeHtml(v.reason||"편집본")} · ${formatDate(v.createdAt)}</div><details><summary>본문 보기</summary><pre class="version-content">${escapeHtml(v.text||"")}</pre></details><button class="btn btn-secondary btn-small">이 버전 복원</button>`;
-    item.querySelector("button").onclick=()=>{if(!confirm("현재 본문을 보존한 뒤 이 버전으로 복원할까요?"))return;saveRevision(post,"복원 전");post.editedContent=v.text;saveAndRefresh(post,true);renderEditPanel(container,post);};versions.appendChild(item);
-  }
-  container.querySelector("#btn-save-version").onclick=()=>{saveRevision(post,"수동 보존");saveAndRefresh(post,true);renderEditPanel(container,post);showToast("편집본을 기록했습니다.");};
-  container.querySelector("#btn-ai-improve").addEventListener("click", async () => {
-    const instruction = prompt("AI에게 어떤 식으로 다듬어달라고 요청할까요? (예: 도입부를 더 흥미롭게, 문장을 더 간결하게)");
-    if (!instruction) return;
-    const btn = container.querySelector("#btn-ai-improve");
-    btn.disabled = true;
-    btn.textContent = "다듬는 중…";
-    try {
-      const system = "너는 한국어 글쓰기 편집자다. 사용자가 제공한 본문을 요청한 방향으로만 수정하고, 의미나 사실을 바꾸지 않는다. 결과는 수정된 본문 전체만 출력한다.";
-      const inputText=post.editedContent;
-      const userMsg = `요청: ${instruction}\n\n[원문]\n${inputText}`;
-      const improved = await callClaude([{ role: "user", content: userMsg }], system, 4096);
-      const proposal=container.querySelector("#edit-proposal");proposal.classList.remove("hidden");
-      proposal.innerHTML=`<h3>AI 수정 제안</h3><div class="proposal-grid"><section><h4>AI 요청 당시 원고</h4><pre>${escapeHtml(inputText)}</pre></section><section><h4>수정 제안 (선택적으로 편집 가능)</h4><textarea class="field" id="proposal-text" rows="15">${escapeHtml(improved)}</textarea></section></div><div class="panel-tools"><button class="btn btn-primary" id="proposal-apply">수정안 채택</button><button class="btn btn-secondary" id="proposal-discard">폐기</button></div>`;
-      proposal.querySelector("#proposal-apply").onclick=()=>{const latest=Store.getPost(post.id);if(!latest)return;if(latest.editedContent!==inputText&&!confirm("AI 요청 뒤 원고가 변경되었습니다. 현재 원고를 버전으로 보존한 뒤 이 수정안을 채택할까요?"))return;saveRevision(latest,"AI 수정 전");latest.editedContent=proposal.querySelector("#proposal-text").value;saveAndRefresh(latest,true);renderEditPanel(container,latest);};
-      proposal.querySelector("#proposal-discard").onclick=()=>proposal.classList.add("hidden");showToast("원고를 변경하지 않았습니다. 비교 후 채택하세요.","success");
-    } catch (e) {
-      showToast("오류: " + e.message, "error");
-    } finally {
-      btn.disabled = false;
-      btn.textContent = "AI에게 다듬어달라고 요청";
-    }
-  });
-
-  container.querySelector("#btn-edit-next").addEventListener("click", () => {
-    advanceStage(post, "seo");
-  });
-}
-
-// ============================================================
-// 7단계: SEO·구조
-// ============================================================
-function renderSeoPanel(container, post) {
-  if (post.seoChecklist.length === 0) post.seoChecklist = defaultSeoChecklist();
-  container.innerHTML = `
-    <div class="panel-card">
-      <div class="panel-head">
-        <div>
-          <h3 class="panel-title">검색 노출용 메타 정보</h3>
-        </div>
-        <div class="panel-tools">
-          <button id="btn-ai-seo" class="btn btn-secondary btn-small">AI로 메타 정보 생성</button>
-        </div>
-      </div>
-      <div class="field-group">
-        <div class="field-label">SEO 제목</div>
-        <input id="seo-title" class="field" value="${escapeHtml(post.seoTitle)}" placeholder="검색에 노출될 제목 (핵심 키워드 포함)" />
-      </div>
-      <div class="field-group">
-        <div class="field-label">메타 설명</div>
-        <textarea id="seo-desc" class="field" style="min-height:80px;" placeholder="검색 결과에 보일 1~2문장 요약">${escapeHtml(post.seoDescription)}</textarea>
-      </div>
-      <div class="field-group">
-        <div class="field-label">핵심 키워드</div>
-        <input id="seo-keywords" class="field" value="${escapeHtml(post.seoKeywords)}" placeholder="쉼표로 구분, 예: 개별주택가격, 이의신청, 용산구" />
-      </div>
-    </div>
-
-    <div class="panel-card">
-      <div class="panel-head"><h3 class="panel-title">구조 점검 체크리스트</h3></div>
-      <div id="seo-checklist"></div>
-      <div style="display:flex; gap:8px; margin-top:12px;">
-        <input id="seo-new-item" class="field" placeholder="체크 항목 추가" />
-        <button id="btn-add-seo-item" class="btn btn-secondary" style="flex-shrink:0;">추가</button>
-      </div>
-      <div class="panel-tools" style="margin-top:14px;">
-        <button id="btn-seo-next" class="btn btn-primary">점검 완료 → 발행 준비로 이동</button>
-      </div>
-    </div>
-  `;
-
-  container.querySelector("#seo-title").addEventListener("input", (e) => { post.seoTitle = e.target.value; saveAndRefreshDebounced(post); });
-  container.querySelector("#seo-desc").addEventListener("input", (e) => { post.seoDescription = e.target.value; saveAndRefreshDebounced(post); });
-  container.querySelector("#seo-keywords").addEventListener("input", (e) => { post.seoKeywords = e.target.value; saveAndRefreshDebounced(post); });
-
-  container.querySelector("#btn-ai-seo").addEventListener("click", async () => {
-    const btn = container.querySelector("#btn-ai-seo");
-    btn.disabled = true;
-    btn.textContent = "생성 중…";
-    try {
-      const system = `다음 블로그 본문을 보고 SEO 제목(30자 내외), 메타 설명(80자 내외), 핵심 키워드(5개, 쉼표구분)를 만들어라. 반드시 JSON으로만 응답: {"title": "...", "description": "...", "keywords": "..."}`;
-      const raw = await callClaude([{ role: "user", content: post.editedContent || post.draftOutput }], system, 600);
-      const cleaned = raw.replace(/```json|```/g, "").trim();
-      const parsed = JSON.parse(cleaned);
-      post.seoTitle = parsed.title || post.seoTitle;
-      post.seoDescription = parsed.description || post.seoDescription;
-      post.seoKeywords = parsed.keywords || post.seoKeywords;
-      saveAndRefresh(post, true);
-      renderSeoPanel(container, post);
-      showToast("SEO 메타 정보를 생성했습니다.", "success");
-    } catch (e) {
-      showToast("오류: " + e.message, "error");
-    } finally {
-      btn.disabled = false;
-      btn.textContent = "AI로 메타 정보 생성";
-    }
-  });
-
-  function renderChecklist() {
-    const el = container.querySelector("#seo-checklist");
-    el.innerHTML = post.seoChecklist.map((item) => `
-      <div class="checklist-item ${item.checked ? "checked" : ""}">
-        <input type="checkbox" data-id="${escapeHtml(item.id)}" ${item.checked ? "checked" : ""} />
-        <span class="checklist-text">${escapeHtml(item.text)}</span>
-        <button class="checklist-remove" data-id="${escapeHtml(item.id)}">✕</button>
-      </div>
-    `).join("");
-    el.querySelectorAll("input[type=checkbox]").forEach((cb) => {
-      cb.addEventListener("change", (e) => {
-        const item = post.seoChecklist.find((i) => i.id === cb.dataset.id);
-        item.checked = e.target.checked;
-        saveAndRefresh(post, true);
-        renderChecklist();
-      });
-    });
-    el.querySelectorAll(".checklist-remove").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        post.seoChecklist = post.seoChecklist.filter((i) => i.id !== btn.dataset.id);
-        saveAndRefresh(post, true);
-        renderChecklist();
-      });
-    });
-  }
-  renderChecklist();
-
-  container.querySelector("#btn-add-seo-item").addEventListener("click", () => {
-    const input = container.querySelector("#seo-new-item");
-    if (!input.value.trim()) return;
-    post.seoChecklist.push({ id: uid(), text: input.value.trim(), checked: false });
-    saveAndRefresh(post, true);
-    input.value = "";
-    renderChecklist();
-  });
-
-  container.querySelector("#btn-seo-next").addEventListener("click", () => {
-    advanceStage(post, "publish");
-  });
-}
-
-// ============================================================
-// 8단계: 발행 준비
-// ============================================================
-function renderPublishPanel(container, post) {
-  if (post.publishChecklist.length === 0) post.publishChecklist = defaultPublishChecklist();
-  container.innerHTML = `
-    <div class="panel-card">
-      <div class="panel-head"><h3 class="panel-title">최종 점검 체크리스트</h3></div>
-      <div id="publish-checklist" class="publish-box"></div>
-      <div style="display:flex; gap:8px; margin-top:12px;">
-        <input id="publish-new-item" class="field" placeholder="체크 항목 추가" />
-        <button id="btn-add-publish-item" class="btn btn-secondary" style="flex-shrink:0;">추가</button>
-      </div>
-    </div>
-
-    <div class="panel-card">
-      <div class="field-group">
-        <div class="field-label">발행 플랫폼</div>
-        <input id="publish-platform" class="field" value="${escapeHtml(post.publishPlatform)}" placeholder="예: 티스토리, 네이버블로그" />
-      </div>
-      <div class="field-group">
-        <div class="field-label">발행 URL (발행 후 입력)</div>
-        <input id="publish-url" class="field" value="${escapeHtml(post.publishUrl)}" placeholder="https://..." />
-      </div>
-      <div class="field-group">
-        <div class="field-label">최종 본문 (복사해서 플랫폼에 붙여넣기)</div>
-        <textarea id="publish-final-content" class="field" style="min-height:300px;">${escapeHtml(post.editedContent)}</textarea>
-        <button id="btn-copy-content" class="btn btn-secondary btn-small" style="margin-top:8px;">본문 클립보드로 복사</button>
-      </div>
-      <div class="panel-tools" style="margin-top:14px;">
-        <button id="btn-export-markdown" class="btn btn-secondary">원고 Markdown 저장</button><button id="btn-publish-next" class="btn btn-primary">발행 완료 처리</button>
-      </div>
-    </div>
-  `;
-
-  function renderChecklist() {
-    const el = container.querySelector("#publish-checklist");
-    el.innerHTML = post.publishChecklist.map((item) => `
-      <div class="checklist-item ${item.checked ? "checked" : ""}">
-        <input type="checkbox" data-id="${escapeHtml(item.id)}" ${item.checked ? "checked" : ""} />
-        <span class="checklist-text">${escapeHtml(item.text)}</span>
-        <button class="checklist-remove" data-id="${escapeHtml(item.id)}">✕</button>
-      </div>
-    `).join("");
-    el.querySelectorAll("input[type=checkbox]").forEach((cb) => {
-      cb.addEventListener("change", (e) => {
-        const item = post.publishChecklist.find((i) => i.id === cb.dataset.id);
-        item.checked = e.target.checked;
-        saveAndRefresh(post, true);
-        renderChecklist();
-      });
-    });
-    el.querySelectorAll(".checklist-remove").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        post.publishChecklist = post.publishChecklist.filter((i) => i.id !== btn.dataset.id);
-        saveAndRefresh(post, true);
-        renderChecklist();
-      });
-    });
-  }
-  renderChecklist();
-
-  container.querySelector("#btn-add-publish-item").addEventListener("click", () => {
-    const input = container.querySelector("#publish-new-item");
-    if (!input.value.trim()) return;
-    post.publishChecklist.push({ id: uid(), text: input.value.trim(), checked: false });
-    saveAndRefresh(post, true);
-    input.value = "";
-    renderChecklist();
-  });
-
-  container.querySelector("#publish-platform").addEventListener("input", (e) => { post.publishPlatform = e.target.value; saveAndRefreshDebounced(post); });
-  container.querySelector("#publish-url").addEventListener("input", (e) => { post.publishUrl = e.target.value; saveAndRefreshDebounced(post); });
-  container.querySelector("#publish-final-content").addEventListener("input", (e) => { post.editedContent = e.target.value; saveAndRefreshDebounced(post); });
-
-  container.querySelector("#btn-copy-content").addEventListener("click", () => {
-    navigator.clipboard.writeText(post.editedContent).then(() => showToast("본문을 클립보드에 복사했습니다.", "success"));
-  });
-
-  container.querySelector("#btn-export-markdown").onclick=()=>downloadFile((post.title||"원고").replace(/[\\/:*?"<>|]/g,"_")+".md",post.editedContent,"text/markdown;charset=utf-8");
-  container.querySelector("#btn-publish-next").addEventListener("click", () => {
-    advanceStage(post, "done");
-  });
-}
-
-// ============================================================
-// 9단계: 발행 완료
-// ============================================================
-function renderDonePanel(container, post) {
-  container.innerHTML = `
-    <div class="panel-card">
-      <div class="panel-head">
-        <div>
-          <h3 class="panel-title">🎉 발행 완료</h3>
-          <p class="panel-desc">발행일: ${formatDate(post.publishedAt) || "기록 없음"} · 플랫폼: ${escapeHtml(post.publishPlatform) || "미기록"}</p>
-        </div>
-      </div>
-      ${post.publishUrl ? `<a href="${escapeHtml(safeUrl(post.publishUrl))}" target="_blank" rel="noopener noreferrer" class="btn btn-secondary">발행된 글 보기 ↗</a>` : ""}
-    </div>
-
-    <div class="panel-card">
-      <div class="panel-head"><h3 class="panel-title">발행 후 회고 / 성과 메모</h3></div>
-      <textarea id="notes-after" class="field" placeholder="조회수, 댓글 반응, 다음에 개선할 점 등을 자유롭게 기록하세요">${escapeHtml(post.notesAfter)}</textarea>
-    </div>
-  `;
-  container.querySelector("#notes-after").addEventListener("input", (e) => {
-    post.notesAfter = e.target.value;
-    saveAndRefreshDebounced(post);
-  });
-}
-
-// ============================================================
-// 전역 이벤트 바인딩 & 초기화
-// ============================================================
-function initApp() {
-  const el=id=>document.getElementById(id);
-  const loginStatus=el("login-status");
-  el("type-filter").innerHTML='<option value="">모든 유형</option>'+optionsFor(POST_TYPES);
-  try {
-    firebase.initializeApp(DEFAULT_FIREBASE_CONFIG);
-    const auth=firebase.auth();
-    auth.setPersistence(firebase.auth.Auth.Persistence.SESSION).then(()=>{
-      auth.onAuthStateChanged(async user=>{
-        if(!user){Store.clearSession();el("app").classList.add("hidden");el("board").replaceChildren();el("stage-panels").replaceChildren();el("knowledge-list").replaceChildren();el("settings-modal").classList.add("hidden");el("login-view").classList.remove("hidden");return;}
-        loginStatus.textContent="계정 및 저장소 확인 중...";
-        try {await Store.login(user);el("login-password").value="";el("login-view").classList.add("hidden");el("app").classList.remove("hidden");showBoardView();}
-        catch(e){loginStatus.textContent=e.message;await auth.signOut();}
-      });
-      el("login-form").onsubmit=async e=>{e.preventDefault();el("btn-login").disabled=true;try{await auth.signInWithEmailAndPassword(el("login-email").value.trim(),el("login-password").value);}catch{loginStatus.textContent="로그인 실패: 이메일, 비밀번호 또는 Firebase 설정을 확인하세요.";}finally{el("btn-login").disabled=false;}};
-    }).catch(()=>{loginStatus.textContent="인증 세션 초기화 실패";});
-    el("btn-logout").onclick=async()=>{if(Store.pending.size&&!confirm("아직 서버 저장을 확인하지 못한 내용이 로컬 복구용으로 남습니다. 로그아웃할까요?"))return;Store.persistRecovery();await auth.signOut();};
-  }catch{loginStatus.textContent="Firebase 설정 또는 연결을 확인하세요.";}
-  el("btn-knowledge").onclick=showKnowledgeView;
-  el("btn-knowledge-back").onclick=showBoardView;
-  el("asset-search").oninput=renderKnowledge;el("asset-archive-filter").onchange=renderKnowledge;
-  el("btn-add-asset").onclick=()=>editAsset();
-  el("btn-save-asset").onclick=saveAsset;
-  el("btn-cancel-asset").onclick=()=>el("asset-editor").classList.add("hidden");
-  for(const id of ["project-filter","type-filter","archive-filter"])el(id).onchange=renderBoard;
-  for(const [id,key] of [["post-project","project"],["post-type","contentType"],["post-tags","tags"],["post-audience","audience"]])el(id).onchange=e=>{const post=Store.getPost(currentPostId);if(post){post[key]=e.target.value.trim();saveAndRefresh(post,true);renderBoard();}};
-  el("btn-retry-sync").onclick=()=>Store.retry();
-  el("btn-recover-local").onclick=async()=>{if(!Object.keys(Store.recovery).length){showToast("복구할 원고가 없습니다.");return;}if(!confirm("복구 자료를 가져오며, 기존 원고와 충돌하는 경우 별도 복구본을 만듭니다. 계속할까요?"))return;const records={...Store.recovery};const count=await Store.importRecords(records);Store.recovery={};localStorage.setItem(Store.localKey()+":legacy-reviewed","1");Store.persistRecovery();Store.refreshStatus();renderBoard();showToast(`${count}건 복구 저장 요청 · 서버 저장 상태를 확인하세요.`);};
-  window.addEventListener("online",()=>Store.retry());window.addEventListener("beforeunload",e=>{if(Store.pending.size){Store.persistRecovery();e.preventDefault();e.returnValue="";}});
-
-  document.getElementById("btn-new-post").addEventListener("click", createNewPost);
-  document.getElementById("btn-back").addEventListener("click", showBoardView);
-
-  document.getElementById("post-title-input").addEventListener("input", (e) => {
-    const post = Store.getPost(currentPostId);
-    if (!post) return;
-    post.title = e.target.value;
-    saveAndRefreshDebounced(post);
-  });
-
-  document.getElementById("post-stage-select").addEventListener("change", (e) => {
-    const post = Store.getPost(currentPostId);
-    if (!post) return;
-    if(!advanceStage(post,e.target.value)) renderPostView();
-  });
-
-  document.getElementById("btn-delete-post").addEventListener("click", () => {
-    if (!currentPostId) return;
-    const post=Store.getPost(currentPostId);if(!post)return;
-    if(confirm(post.archivedAt?"보관을 해제할까요?":"이 글을 보관함으로 이동할까요?")){Store.deletePost(currentPostId);showBoardView();showToast("보관 상태를 변경했습니다.");}
-  });
-
-  document.getElementById("search-box").addEventListener("input", (e) => {
-    boardSearchTerm = e.target.value;
-    renderBoard();
-  });
-
-  // 설정 모달
-  document.getElementById("btn-settings").addEventListener("click", () => {
-    document.getElementById("settings-modal").classList.remove("hidden");Store.refreshStatus();
-    const day=new Date().toLocaleDateString("sv-SE"), usage=readLocal("writing_usage_"+Store.owner.uid)[day];el("usage-status").textContent=usage?`오늘 성공 ${usage.calls}건 · 입력 ${usage.input} / 출력 ${usage.output} 토큰 · 검색 ${usage.search}회 (현재 기기)`:"오늘 기록 없음 (현재 기기)";
-  });
-  document.getElementById("btn-close-settings").addEventListener("click", () => {
-    document.getElementById("settings-modal").classList.add("hidden");
-  });
-  document.getElementById("settings-modal").addEventListener("click", (e) => {
-    if (e.target.id === "settings-modal") e.target.classList.add("hidden");
-  });
-
-  el("btn-export-data").onclick=()=>downloadFile(`writing-studio-backup-${nowISO().slice(0,10)}.json`,JSON.stringify(makeBackup(),null,2));
-  el("btn-import-data").onclick=()=>el("import-file-input").click();
-  el("import-file-input").onchange=async e=>{
-    const file=e.target.files[0];e.target.value="";if(!file)return;
-    try{const raw=JSON.parse(await file.text());const imported=parseBackup(raw);const recovered=raw.format?normalizeRecords(raw.recovery):{};const records={...imported};for(const record of Object.values(recovered)){const copy=makeRecoveryCopy(record);records[copy.id]=copy;}
-      if(!confirm(`${Object.keys(records).length}건을 가져올까요? 기존 자료와 충돌하는 경우 별도 복구본을 만듭니다.`))return;
-      const count=await Store.importRecords(records);renderBoard();showToast(`${count}건 저장 요청 · 동기화 상태를 확인하세요.`);
-    }catch(err){showToast(err.message,"error");}
-  };
-
-  renderBoard();
-}
-
-document.addEventListener("DOMContentLoaded", initApp);
+document.addEventListener("DOMContentLoaded",initApp);
